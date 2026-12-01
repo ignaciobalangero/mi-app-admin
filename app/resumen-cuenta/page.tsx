@@ -6,6 +6,7 @@ import { useRol } from "../../lib/useRol";
 import { collection, getDocs, query, where, orderBy, Timestamp } from "firebase/firestore";
 import { db } from "../../lib/firebase";
 import { BarChart, Bar, XAxis, YAxis, Tooltip, ResponsiveContainer, Legend } from "recharts";
+import EstadisticasClientes from "./EstadisticasClientes";
 import * as XLSX from "xlsx";
 
 /** Líneas de venta que corresponden a stock extra (hoja / Google Sheets), no accesorios ni repuestos clásicos. */
@@ -174,6 +175,7 @@ export default function ResumenSimplificado() {
   } | null>(null);
   const [cargandoFallbackRepuestos, setCargandoFallbackRepuestos] = useState(false);
   const [brutos, setBrutos] = useState<BrutosMes | null>(null);
+  const [pestana, setPestana] = useState<"ganancias" | "estadisticas">("ganancias");
 
   useEffect(() => {
     const cargarDatos = async () => {
@@ -453,7 +455,34 @@ export default function ResumenSimplificado() {
             </div>
           </div>
 
-          {loading ? (
+          <div className="flex gap-2">
+            <button
+              type="button"
+              onClick={() => setPestana("ganancias")}
+              className={`rounded-xl px-4 py-2 text-sm font-bold ${
+                pestana === "ganancias"
+                  ? "bg-[#2c3e50] text-white shadow"
+                  : "bg-white text-gray-700 border border-gray-300"
+              }`}
+            >
+              Ganancias
+            </button>
+            <button
+              type="button"
+              onClick={() => setPestana("estadisticas")}
+              className={`rounded-xl px-4 py-2 text-sm font-bold ${
+                pestana === "estadisticas"
+                  ? "bg-[#2c3e50] text-white shadow"
+                  : "bg-white text-gray-700 border border-gray-300"
+              }`}
+            >
+              Estadísticas
+            </button>
+          </div>
+
+          {pestana === "estadisticas" && rol?.negocioID ? (
+            <EstadisticasClientes negocioID={rol.negocioID} mesInicial={mesSeleccionado} />
+          ) : loading ? (
             <div className="bg-white rounded-2xl p-8 shadow-lg text-center">
               <div className="w-12 h-12 bg-blue-100 rounded-full flex items-center justify-center mx-auto mb-4 animate-pulse">
                 <span className="text-2xl">⏳</span>
