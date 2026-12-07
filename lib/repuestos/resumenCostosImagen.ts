@@ -1,13 +1,27 @@
 import { jsPDF } from "jspdf";
 import autoTable from "jspdf-autotable";
 
+export type FamiliaModelo = "iPhone" | "Android";
+
 export type ItemResumenCosto = {
   marca: string;
+  categoria: string;
   modelo: string;
+  familia: FamiliaModelo;
   cantidad: number;
   moneda: "ARS" | "USD";
   costo: number;
 };
+
+/** iPhone si el producto o la categoría lo nombran. El resto queda como Android. */
+export function familiaModelo(producto: string, categoria: string): FamiliaModelo {
+  const texto = `${producto} ${categoria}`
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase();
+  if (/\biphone\b|\bipad\b|\bapple\b|\bifone\b/.test(texto)) return "iPhone";
+  return "Android";
+}
 
 export type FilaResumenCosto = {
   modelo: string;
@@ -99,7 +113,11 @@ function textoTotales(ars: number, usd: number): string {
 }
 
 /** PDF en páginas A4. El texto sigue nítido aunque haya muchos modelos. */
-export function archivoResumenCostoPdf(resumen: ResumenCostoArmado, fecha: string): File {
+export function archivoResumenCostoPdf(
+  resumen: ResumenCostoArmado,
+  fecha: string,
+  nota?: string
+): File {
   const doc = new jsPDF({ unit: "mm", format: "a4" });
   doc.setFontSize(16);
   doc.text("Stock de repuestos", 14, 16);
@@ -111,6 +129,17 @@ export function archivoResumenCostoPdf(resumen: ResumenCostoArmado, fecha: strin
     22
   );
   doc.setTextColor(0);
+
+  let startY = 28;
+  const notaLimpia = nota?.trim();
+  if (notaLimpia) {
+    doc.setFontSize(9);
+    doc.setTextColor(60);
+    const lineas = doc.splitTextToSize(notaLimpia, 180) as string[];
+    doc.text(lineas, 14, 28);
+    startY = 28 + lineas.length * 4 + 3;
+    doc.setTextColor(0);
+  }
 
   const body: Celda[][] = [];
   for (const grupo of resumen.grupos) {
@@ -167,7 +196,7 @@ export function archivoResumenCostoPdf(resumen: ResumenCostoArmado, fecha: strin
   ]);
 
   autoTable(doc, {
-    startY: 28,
+    startY,
     head: [["Modelo", "Cant.", "Costo", "Total"]],
     body,
     theme: "grid",

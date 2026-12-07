@@ -4,11 +4,13 @@ import { useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { collection, getDocs } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { fusionarValoresUnicos } from "@/lib/categoriaRepuesto";
+import { fusionarCategoriasUnicas, fusionarValoresUnicos, mismoCategoria } from "@/lib/categoriaRepuesto";
 import { normalizarMoneda } from "@/lib/monedaRepuesto";
 import {
   armarResumenCosto,
   archivoResumenCostoPdf,
+  familiaModelo,
+  type FamiliaModelo,
   type ItemResumenCosto,
 } from "@/lib/repuestos/resumenCostosImagen";
 
@@ -24,6 +26,8 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
   const [items, setItems] = useState<ItemResumenCosto[]>([]);
   const [marcas, setMarcas] = useState<string[]>([]);
   const [elegidas, setElegidas] = useState<string[]>([]);
+  const [categoriasElegidas, setCategoriasElegidas] = useState<string[]>([]);
+  const [familiasElegidas, setFamiliasElegidas] = useState<FamiliaModelo[]>(["Android", "iPhone"]);
 
   useEffect(() => {
     if (!abierto || !negocioID) return;
@@ -36,18 +40,25 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
           const data = d.data() as Record<string, unknown>;
           return {
             marca: String(data.marca ?? "").trim(),
+            categoria: String(data.categoria ?? "").trim(),
             modelo: String(data.producto ?? "").trim() || "Sin nombre",
+            familia: familiaModelo(String(data.producto ?? ""), String(data.categoria ?? "")),
             cantidad: Number(data.cantidad) || 0,
             moneda: normalizarMoneda(data.moneda),
             costo: Number(data.precioCosto) || 0,
           };
         });
         if (cancelado) return;
-        const nombres = fusionarValoresUnicos(lista.map((p) => p.marca));
-        if (lista.some((p) => p.cantidad > 0 && !p.marca.trim())) nombres.push("Sin marca");
+        const enStock = lista.filter((p) => p.cantidad > 0);
+        const nombres = fusionarValoresUnicos(enStock.map((p) => p.marca));
+        if (enStock.some((p) => !p.marca.trim())) nombres.push("Sin marca");
+        const cats = fusionarCategoriasUnicas(enStock.map((p) => p.categoria));
+        if (enStock.some((p) => !p.categoria.trim())) cats.push("Sin categoría");
         setItems(lista);
         setMarcas(nombres);
         setElegidas(nombres);
+        setCategoriasElegidas(cats);
+        setFamiliasElegidas(["Android", "iPhone"]);
       } catch (e) {
         console.error(e);
         if (!cancelado) alert("No se pudo cargar el stock.");
@@ -60,16 +71,64 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
     };
   }, [abierto, negocioID]);
 
-  const resumen = useMemo(() => {
-    const todas = elegidas.length === marcas.length;
-    const filtrados = items.filter((item) => {
+  const categoriasVisibles = useMemo(() => {
+    const todasMarcas = marcas.length > 0 && elegidas.length === marcas.length;
+    const base = items.filter((item) => {
       if (!(item.cantidad > 0)) return false;
-      if (todas) return true;
+      if (todasMarcas) return true;
       const marca = item.marca.trim() || "Sin marca";
       return elegidas.includes(marca);
     });
-    return armarResumenCosto(filtrados);
+    const cats = fusionarCategoriasUnicas(base.map((p) => p.categoria));
+    if (base.some((p) => !p.categoria.trim())) cats.push("Sin categoría");
+    return cats;
   }, [items, elegidas, marcas.length]);
+
+  const resumen = useMemo(() => {
+    const todasMarcas = marcas.length > 0 && elegidas.length === marcas.length;
+    const todasCategorias =
+      categoriasVisibles.length > 0 &&
+      categoriasVisibles.every((categoria) => categoriasElegidas.includes(categoria));
+    const filtrados = items.filter((item) => {
+      if (!(item.cantidad > 0)) return false;
+      if (!todasMarcas) {
+        const marca = item.marca.trim() || "Sin marca";
+        if (!elegidas.includes(marca)) return false;
+      }
+      if (!todasCategorias) {
+        const cat = item.categoria.trim();
+        const entra = categoriasElegidas.some((elegida) =>
+          elegida === "Sin categoría" ? !cat : mismoCategoria(cat, elegida)
+        );
+        if (!entra) return false;
+      }
+      if (familiasElegidas.length < 2 && !familiasElegidas.includes(item.familia)) return false;
+      return true;
+    });
+    const distintas = new Set(filtrados.map((item) => item.categoria.trim() || "Sin categoría"));
+    const acotoCategorias =
+      categoriasVisibles.length > 0 &&
+      categoriasVisibles.some((categoria) => !categoriasElegidas.includes(categoria));
+    const paraPdf = filtrados.map((item) =>
+      acotoCategorias && distintas.size > 1
+        ? { ...item, modelo: `${item.modelo} · ${item.categoria.trim() || "Sin categoría"}` }
+        : item
+    );
+    return armarResumenCosto(paraPdf);
+  }, [items, elegidas, marcas.length, categoriasElegidas, categoriasVisibles, familiasElegidas]);
+
+  const notaPdf = useMemo(() => {
+    const partes: string[] = [];
+    const categoriasMarcadas = categoriasVisibles.filter((categoria) => categoriasElegidas.includes(categoria));
+    if (categoriasVisibles.length > 0 && categoriasMarcadas.length !== categoriasVisibles.length && categoriasMarcadas.length > 0) {
+      partes.push(`Categorías: ${categoriasMarcadas.join(", ")}`);
+    }
+    if (marcas.length > 0 && elegidas.length !== marcas.length && elegidas.length > 0) {
+      partes.push(`Marcas: ${elegidas.join(", ")}`);
+    }
+    if (familiasElegidas.length === 1) partes.push(`Modelo: ${familiasElegidas[0]}`);
+    return partes.join(" · ");
+  }, [categoriasVisibles, categoriasElegidas, marcas, elegidas, familiasElegidas]);
 
   const alternar = (marca: string) => {
     setElegidas((prev) =>
@@ -77,14 +136,26 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
     );
   };
 
+  const alternarFamilia = (familia: FamiliaModelo) => {
+    setFamiliasElegidas((prev) =>
+      prev.includes(familia) ? prev.filter((item) => item !== familia) : [...prev, familia]
+    );
+  };
+
+  const alternarCategoria = (categoria: string) => {
+    setCategoriasElegidas((prev) =>
+      prev.includes(categoria) ? prev.filter((item) => item !== categoria) : [...prev, categoria]
+    );
+  };
+
   const armarPdf = () => {
     const fecha = new Date().toLocaleString("es-AR", { dateStyle: "short", timeStyle: "short" });
-    return archivoResumenCostoPdf(resumen, fecha);
+    return archivoResumenCostoPdf(resumen, fecha, notaPdf);
   };
 
   const descargar = () => {
     if (resumen.modelos === 0) {
-      alert("No hay modelos con stock en las marcas elegidas.");
+      alert("No hay modelos con stock en lo elegido.");
       return;
     }
     const file = armarPdf();
@@ -98,7 +169,7 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
 
   const enviar = async () => {
     if (resumen.modelos === 0) {
-      alert("No hay modelos con stock en las marcas elegidas.");
+      alert("No hay modelos con stock en lo elegido.");
       return;
     }
     setEnviando(true);
@@ -141,7 +212,7 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
         <div className="flex items-center justify-between border-b border-[#ecf0f1] px-4 py-3">
           <div>
             <h3 className="font-bold text-[#2c3e50]">PDF · costos</h3>
-            <p className="text-xs text-[#7f8c8d]">Modelos, cantidad y costo, en varias páginas si hace falta</p>
+            <p className="text-xs text-[#7f8c8d]">Marca, modelo (Android o iPhone) y categoría</p>
           </div>
           <button type="button" onClick={onCerrar} className="text-sm font-semibold text-[#7f8c8d]">
             Cerrar
@@ -153,6 +224,60 @@ export default function ModalResumenCostosWhatsapp({ abierto, negocioID, onCerra
             <p className="py-8 text-center text-sm text-[#7f8c8d]">Cargando stock…</p>
           ) : (
             <>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#2c3e50]">Modelo</span>
+                <button
+                  type="button"
+                  onClick={() => setFamiliasElegidas(["Android", "iPhone"])}
+                  className="text-xs font-semibold text-[#128C7E]"
+                >
+                  Ambos
+                </button>
+              </div>
+              <p className="mb-2 text-[11px] text-[#7f8c8d]">
+                iPhone es lo que dice iPhone en el producto o la categoría. El resto entra como Android.
+              </p>
+              <div className="mb-4 space-y-1 rounded-xl border border-[#ecf0f1] p-2">
+                {(["Android", "iPhone"] as const).map((familia) => (
+                  <label key={familia} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[#f8f9fa]">
+                    <input
+                      type="checkbox"
+                      checked={familiasElegidas.includes(familia)}
+                      onChange={() => alternarFamilia(familia)}
+                      className="h-4 w-4"
+                    />
+                    <span className="text-sm">{familia}</span>
+                  </label>
+                ))}
+              </div>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-sm font-semibold text-[#2c3e50]">Categorías</span>
+                <span className="flex gap-3">
+                  <button type="button" onClick={() => setCategoriasElegidas(categoriasVisibles)} className="text-xs font-semibold text-[#128C7E]">
+                    Todas
+                  </button>
+                  <button type="button" onClick={() => setCategoriasElegidas([])} className="text-xs font-semibold text-[#7f8c8d]">
+                    Ninguna
+                  </button>
+                </span>
+              </div>
+              <div className="mb-4 max-h-40 space-y-1 overflow-y-auto rounded-xl border border-[#ecf0f1] p-2">
+                {categoriasVisibles.length === 0 ? (
+                  <p className="px-2 py-3 text-sm text-[#7f8c8d]">No hay categorías con stock.</p>
+                ) : (
+                  categoriasVisibles.map((categoria) => (
+                    <label key={categoria} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-[#f8f9fa]">
+                      <input
+                        type="checkbox"
+                        checked={categoriasElegidas.includes(categoria)}
+                        onChange={() => alternarCategoria(categoria)}
+                        className="h-4 w-4"
+                      />
+                      <span className="text-sm">{categoria}</span>
+                    </label>
+                  ))
+                )}
+              </div>
               <div className="mb-2 flex items-center justify-between">
                 <span className="text-sm font-semibold text-[#2c3e50]">Marcas</span>
                 <span className="flex gap-3">
