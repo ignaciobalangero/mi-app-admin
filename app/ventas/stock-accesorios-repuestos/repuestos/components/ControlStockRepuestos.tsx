@@ -32,6 +32,7 @@ import {
   type LineaConteoStock,
   type ProductoControlStock,
 } from "@/lib/controlStockRepuestos";
+import type { FamiliaModelo } from "@/lib/repuestos/resumenCostosImagen";
 
 type PasoControl = "config" | "conteo" | "resumen";
 
@@ -58,8 +59,11 @@ export default function ControlStockRepuestos({
   const [categorias, setCategorias] = useState<string[]>([]);
   const [marcas, setMarcas] = useState<string[]>([]);
   const [proveedores, setProveedores] = useState<string[]>([]);
-  const [categoriaFiltro, setCategoriaFiltro] = useState("");
+  const [categoriasElegidas, setCategoriasElegidas] = useState<string[]>([]);
+  const [familiasElegidas, setFamiliasElegidas] = useState<FamiliaModelo[]>(["Android", "iPhone"]);
   const [marcaFiltro, setMarcaFiltro] = useState("");
+  const [confirmandoBorrado, setConfirmandoBorrado] = useState(false);
+  const [eliminando, setEliminando] = useState(false);
   const [proveedorFiltro, setProveedorFiltro] = useState("");
   const [filtroTienda, setFiltroTienda] = useState<FiltroTiendaControl>("todos");
 
@@ -83,12 +87,16 @@ export default function ControlStockRepuestos({
 
   const filtrosActivos = useMemo(
     () => ({
-      categoria: categoriaFiltro || undefined,
+      categorias:
+        categorias.length > 0 && categoriasElegidas.length === categorias.length
+          ? undefined
+          : categoriasElegidas,
+      familias: familiasElegidas.length === 2 ? undefined : familiasElegidas,
       marca: marcaFiltro || undefined,
       proveedor: proveedorFiltro || undefined,
       filtroTienda,
     }),
-    [categoriaFiltro, marcaFiltro, proveedorFiltro, filtroTienda]
+    [categorias, categoriasElegidas, familiasElegidas, marcaFiltro, proveedorFiltro, filtroTienda]
   );
 
   const productosFiltrados = useMemo(
@@ -108,7 +116,10 @@ export default function ControlStockRepuestos({
         docAProductoControlStock(d.id, d.data() as Record<string, unknown>)
       );
       setTodosProductos(lista);
-      setCategorias(fusionarCategoriasUnicas(lista.map((p) => p.categoria)));
+      const nombresCategoria = fusionarCategoriasUnicas(lista.map((p) => p.categoria));
+      setCategorias(nombresCategoria);
+      setCategoriasElegidas(nombresCategoria);
+      setFamiliasElegidas(["Android", "iPhone"]);
       setMarcas(fusionarValoresUnicos(lista.map((p) => p.marca)));
       setProveedores(fusionarValoresUnicos(lista.map((p) => p.proveedor)));
     } catch (e) {
@@ -126,7 +137,8 @@ export default function ControlStockRepuestos({
       setDiferencias([]);
       setDiferenciasPrecio([]);
       setLineas([]);
-      setCategoriaFiltro("");
+      setCategoriasElegidas([]);
+      setFamiliasElegidas(["Android", "iPhone"]);
       setMarcaFiltro("");
       setProveedorFiltro("");
       setFiltroTienda("todos");
@@ -149,6 +161,7 @@ export default function ControlStockRepuestos({
         l.producto.marca,
         l.producto.proveedor,
         l.producto.categoria,
+        l.producto.familia,
       ]
         .join(" ")
         .toLowerCase();
@@ -206,6 +219,46 @@ export default function ControlStockRepuestos({
           : l
       )
     );
+  };
+
+  const alternarCategoria = (categoria: string) => {
+    setCategoriasElegidas((prev) =>
+      prev.includes(categoria) ? prev.filter((item) => item !== categoria) : [...prev, categoria]
+    );
+  };
+
+  const alternarFamilia = (familia: FamiliaModelo) => {
+    setFamiliasElegidas((prev) =>
+      prev.includes(familia) ? prev.filter((item) => item !== familia) : [...prev, familia]
+    );
+  };
+
+  const marcados = lineas.filter((linea) => linea.contado);
+
+  const eliminarMarcados = async () => {
+    if (!negocioID || marcados.length === 0) return;
+    setEliminando(true);
+    try {
+      const ids = marcados.map((linea) => linea.producto.id);
+      const CHUNK = 450;
+      for (let i = 0; i < ids.length; i += CHUNK) {
+        const batch = writeBatch(db);
+        for (const id of ids.slice(i, i + CHUNK)) {
+          batch.delete(doc(db, `negocios/${negocioID}/stockRepuestos`, id));
+        }
+        await batch.commit();
+      }
+      const quedan = new Set(ids);
+      setLineas((prev) => prev.filter((linea) => !quedan.has(linea.producto.id)));
+      setTodosProductos((prev) => prev.filter((producto) => !quedan.has(producto.id)));
+      setConfirmandoBorrado(false);
+      onStockActualizado?.();
+    } catch (e) {
+      console.error(e);
+      alert("No se pudieron eliminar los productos.");
+    } finally {
+      setEliminando(false);
+    }
   };
 
   const marcarTodosContados = () => {
@@ -430,21 +483,71 @@ export default function ControlStockRepuestos({
               <>
                 <div className="rounded-2xl border border-[#ecf0f1] bg-white p-5 shadow-sm space-y-4">
                   <div>
-                    <label className="mb-1 block text-sm font-semibold">
-                      Categoría
-                    </label>
-                    <select
-                      value={categoriaFiltro}
-                      onChange={(e) => setCategoriaFiltro(e.target.value)}
-                      className="w-full rounded-xl border-2 border-[#ecf0f1] bg-[#f8f9fa] px-3 py-3 text-base focus:border-[#3498db] focus:outline-none"
-                    >
-                      <option value="">Todas las categorías</option>
-                      {categorias.map((c) => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-sm font-semibold">Modelo</label>
+                      <button
+                        type="button"
+                        onClick={() => setFamiliasElegidas(["Android", "iPhone"])}
+                        className="text-xs font-semibold text-[#2980b9]"
+                      >
+                        Ambos
+                      </button>
+                    </div>
+                    <p className="mb-2 text-xs text-[#7f8c8d]">
+                      iPhone es lo que dice iPhone en el producto o la categoría. El resto entra como Android.
+                    </p>
+                    <div className="space-y-1 rounded-xl border-2 border-[#ecf0f1] bg-[#f8f9fa] p-2">
+                      {(["Android", "iPhone"] as const).map((familia) => (
+                        <label key={familia} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-white">
+                          <input
+                            type="checkbox"
+                            checked={familiasElegidas.includes(familia)}
+                            onChange={() => alternarFamilia(familia)}
+                            className="h-4 w-4"
+                          />
+                          <span className="text-sm">{familia}</span>
+                        </label>
                       ))}
-                    </select>
+                    </div>
+                  </div>
+
+                  <div>
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <label className="text-sm font-semibold">Categorías</label>
+                      <span className="flex gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setCategoriasElegidas(categorias)}
+                          className="text-xs font-semibold text-[#2980b9]"
+                        >
+                          Todas
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCategoriasElegidas([])}
+                          className="text-xs font-semibold text-[#7f8c8d]"
+                        >
+                          Ninguna
+                        </button>
+                      </span>
+                    </div>
+                    <div className="max-h-40 space-y-1 overflow-y-auto rounded-xl border-2 border-[#ecf0f1] bg-[#f8f9fa] p-2">
+                      {categorias.length === 0 ? (
+                        <p className="px-2 py-2 text-sm text-[#7f8c8d]">No hay categorías.</p>
+                      ) : (
+                        categorias.map((categoria) => (
+                          <label key={categoria} className="flex cursor-pointer items-center gap-2 rounded-lg px-2 py-1.5 hover:bg-white">
+                            <input
+                              type="checkbox"
+                              checked={categoriasElegidas.includes(categoria)}
+                              onChange={() => alternarCategoria(categoria)}
+                              className="h-4 w-4"
+                            />
+                            <span className="text-sm">{categoria}</span>
+                          </label>
+                        ))
+                      )}
+                    </div>
                   </div>
 
                   <div>
@@ -589,6 +692,14 @@ export default function ControlStockRepuestos({
                 className="rounded-xl border border-[#27ae60] bg-[#d5f4e6] px-3 py-2 text-sm font-semibold text-[#229954]"
               >
                 Marcar todos
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmandoBorrado(true)}
+                disabled={marcados.length === 0 || eliminando}
+                className="rounded-xl border border-[#e74c3c] bg-[#fdecea] px-3 py-2 text-sm font-semibold text-[#c0392b] disabled:opacity-40"
+              >
+                Eliminar marcados ({marcados.length})
               </button>
             </div>
             {ultimoEscaneoMsg ? (
@@ -1092,6 +1203,35 @@ export default function ControlStockRepuestos({
                 className="w-full rounded-xl border-2 border-[#2c3e50] px-4 py-3 font-semibold text-[#2c3e50] disabled:opacity-40"
               >
                 Confirmar y escanear otro
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {confirmandoBorrado ? (
+        <div className="fixed inset-0 z-[2147483003] flex items-end justify-center bg-black/50 p-4 sm:items-center">
+          <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
+            <h3 className="text-lg font-bold text-[#2c3e50]">Eliminar del stock</h3>
+            <p className="mt-2 text-sm text-[#7f8c8d]">
+              Se borran {marcados.length} producto{marcados.length === 1 ? "" : "s"}. Sirve para sacarlos del sistema, por ejemplo si los vendiste al costo. No se puede deshacer.
+            </p>
+            <div className="mt-4 flex gap-2">
+              <button
+                type="button"
+                onClick={() => setConfirmandoBorrado(false)}
+                disabled={eliminando}
+                className="rounded-xl border-2 border-[#ecf0f1] px-4 py-3 font-semibold text-[#7f8c8d]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                onClick={() => void eliminarMarcados()}
+                disabled={eliminando}
+                className="flex-1 rounded-xl bg-[#e74c3c] px-4 py-3 font-bold text-white disabled:opacity-50"
+              >
+                {eliminando ? "Eliminando…" : "Eliminar"}
               </button>
             </div>
           </div>

@@ -1,5 +1,6 @@
 import { mismoCategoria } from "@/lib/categoriaRepuesto";
 import { normalizarMoneda, pesosDesdeMoneda } from "@/lib/monedaRepuesto";
+import { familiaModelo, type FamiliaModelo } from "@/lib/repuestos/resumenCostosImagen";
 
 export type FiltroTiendaControl = "todos" | "tienda" | "no_tienda";
 
@@ -8,6 +9,7 @@ export interface ProductoControlStock {
   codigo: string;
   codigoBarras?: string;
   categoria: string;
+  familia: FamiliaModelo;
   producto: string;
   marca: string;
   proveedor: string;
@@ -20,7 +22,10 @@ export interface ProductoControlStock {
 }
 
 export interface FiltrosControlStock {
-  categoria?: string;
+  /** Si viene la lista, solo esas. Vacía: ninguno. Sin el campo: todas. */
+  categorias?: string[];
+  /** Android, iPhone o ambos. Vacía: ninguno. Sin el campo: ambos. */
+  familias?: FamiliaModelo[];
   marca?: string;
   proveedor?: string;
   filtroTienda: FiltroTiendaControl;
@@ -75,6 +80,7 @@ export function docAProductoControlStock(
     codigo: String(data.codigo ?? id),
     codigoBarras: data.codigoBarras ? String(data.codigoBarras).trim() : undefined,
     categoria: String(data.categoria ?? "").trim() || "Sin categoría",
+    familia: familiaModelo(String(data.producto ?? ""), String(data.categoria ?? "")),
     producto: String(data.producto ?? "").trim() || "Sin nombre",
     marca: String(data.marca ?? "").trim(),
     proveedor: String(data.proveedor ?? "").trim(),
@@ -140,8 +146,14 @@ export function filtrarProductosControl(
 ): ProductoControlStock[] {
   let lista = [...productos];
 
-  if (filtros.categoria) {
-    lista = lista.filter((p) => mismoCategoria(p.categoria, filtros.categoria!));
+  if (filtros.categorias) {
+    lista = lista.filter((p) =>
+      filtros.categorias!.some((categoria) => mismoCategoria(p.categoria, categoria))
+    );
+  }
+
+  if (filtros.familias) {
+    lista = lista.filter((p) => filtros.familias!.includes(p.familia));
   }
 
   if (filtros.marca) {
@@ -167,7 +179,12 @@ export function filtrarProductosControl(
 
 export function subtituloFiltrosControl(filtros: FiltrosControlStock): string {
   const partes: string[] = [];
-  if (filtros.categoria) partes.push(`Categoría: ${filtros.categoria}`);
+  if (filtros.categorias && filtros.categorias.length > 0) {
+    partes.push(`Categorías: ${filtros.categorias.join(", ")}`);
+  }
+  if (filtros.familias && filtros.familias.length === 1) {
+    partes.push(`Modelo: ${filtros.familias[0]}`);
+  }
   if (filtros.marca) partes.push(`Marca: ${filtros.marca}`);
   if (filtros.proveedor) partes.push(`Proveedor: ${filtros.proveedor}`);
   partes.push(etiquetaFiltroTienda(filtros.filtroTienda));
