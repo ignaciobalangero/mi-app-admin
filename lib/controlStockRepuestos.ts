@@ -267,6 +267,10 @@ export function calcularDiferenciasPrecio(
   return difs;
 }
 
+export function sumaCantidades(productos: { cantidad: number }[]): number {
+  return productos.reduce((total, producto) => total + (Number(producto.cantidad) || 0), 0);
+}
+
 export function etiquetaFiltroTienda(filtro: FiltroTiendaControl): string {
   switch (filtro) {
     case "tienda":
@@ -292,6 +296,7 @@ export function generarHtmlImpresionControlStock(opts: {
   productos: ProductoControlStock[];
   mostrarTienda?: boolean;
 }): string {
+  const unidades = sumaCantidades(opts.productos);
   const filas = opts.productos
     .map(
       (p) => `
@@ -364,7 +369,7 @@ export function generarHtmlImpresionControlStock(opts: {
 </head>
 <body>
   <h1>${escHtml(opts.titulo)}</h1>
-  <div class="meta">${escHtml(opts.subtitulo)} · ${opts.productos.length} ítems · ${new Date().toLocaleString("es-AR")}</div>
+  <div class="meta">${escHtml(opts.subtitulo)} · ${opts.productos.length} ítems · ${unidades} unidades · ${new Date().toLocaleString("es-AR")}</div>
   <table>
     <thead>
       <tr>
@@ -378,6 +383,14 @@ export function generarHtmlImpresionControlStock(opts: {
       </tr>
     </thead>
     <tbody>${filas}</tbody>
+    <tfoot>
+      <tr>
+        <td colspan="4"><strong>Total</strong></td>
+        <td class="c-st"><strong>${unidades}</strong></td>
+        ${opts.mostrarTienda ? "<td></td>" : ""}
+        <td></td>
+      </tr>
+    </tfoot>
   </table>
   <script>
     window.onload = function() {

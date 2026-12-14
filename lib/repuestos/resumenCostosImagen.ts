@@ -34,6 +34,7 @@ export type FilaResumenCosto = {
 export type GrupoResumenCosto = {
   marca: string;
   filas: FilaResumenCosto[];
+  unidades: number;
   totalARS: number;
   totalUSD: number;
 };
@@ -76,11 +77,13 @@ export function armarResumenCosto(items: ItemResumenCosto[]): ResumenCostoArmado
       filas.sort((a, b) => a.modelo.localeCompare(b.modelo, "es"));
       let totalARS = 0;
       let totalUSD = 0;
+      let unidades = 0;
       for (const fila of filas) {
         if (fila.moneda === "USD") totalUSD += fila.total;
         else totalARS += fila.total;
+        unidades += fila.cantidad;
       }
-      return { marca, filas, totalARS, totalUSD };
+      return { marca, filas, unidades, totalARS, totalUSD };
     });
 
   let totalARS = 0;
@@ -145,7 +148,7 @@ export function archivoResumenCostoPdf(
   for (const grupo of resumen.grupos) {
     body.push([
       {
-        content: grupo.marca,
+        content: `${grupo.marca} · ${grupo.unidades} u.`,
         colSpan: 4,
         styles: {
           fillColor: [14, 102, 85],
@@ -162,36 +165,44 @@ export function archivoResumenCostoPdf(
         dineroCosto(fila.moneda, fila.total),
       ]);
     }
+    const filaTotal = {
+      fontStyle: "bold" as const,
+      fillColor: [232, 248, 245],
+    };
     body.push([
       {
         content: `Subtotal ${grupo.marca}`,
-        colSpan: 3,
-        styles: { fontStyle: "bold", fillColor: [232, 248, 245] },
+        styles: filaTotal,
       },
       {
+        content: String(grupo.unidades),
+        styles: { ...filaTotal, halign: "right" },
+      },
+      { content: "", styles: filaTotal },
+      {
         content: textoTotales(grupo.totalARS, grupo.totalUSD),
-        styles: { fontStyle: "bold", halign: "right", fillColor: [232, 248, 245] },
+        styles: { ...filaTotal, halign: "right" },
       },
     ]);
   }
+  const filaGranTotal = {
+    fontStyle: "bold" as const,
+    fillColor: [14, 102, 85],
+    textColor: [255, 255, 255],
+  };
   body.push([
     {
-      content: "Total costo",
-      colSpan: 3,
-      styles: {
-        fontStyle: "bold",
-        fillColor: [14, 102, 85],
-        textColor: [255, 255, 255],
-      },
+      content: "Total",
+      styles: filaGranTotal,
     },
     {
+      content: String(resumen.unidades),
+      styles: { ...filaGranTotal, halign: "right" },
+    },
+    { content: "", styles: filaGranTotal },
+    {
       content: textoTotales(resumen.totalARS, resumen.totalUSD),
-      styles: {
-        fontStyle: "bold",
-        halign: "right",
-        fillColor: [14, 102, 85],
-        textColor: [255, 255, 255],
-      },
+      styles: { ...filaGranTotal, halign: "right" },
     },
   ]);
 

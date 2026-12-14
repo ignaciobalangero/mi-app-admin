@@ -21,6 +21,7 @@ import {
   crearLineasConteo,
   docAProductoControlStock,
   filtrarProductosControl,
+  sumaCantidades,
   generarHtmlImpresionControlStock,
   imprimirControlStock,
   parseStockReal,
@@ -234,6 +235,9 @@ export default function ControlStockRepuestos({
   };
 
   const marcados = lineas.filter((linea) => linea.contado);
+  const unidadesFiltradas = sumaCantidades(productosFiltrados);
+  const unidadesMarcadas = sumaCantidades(marcados.map((linea) => linea.producto));
+  const unidadesEnConteo = sumaCantidades(lineas.map((linea) => linea.producto));
 
   const eliminarMarcados = async () => {
     if (!negocioID || marcados.length === 0) return;
@@ -623,7 +627,9 @@ export default function ControlStockRepuestos({
                     <strong className="text-[#2c3e50]">
                       {productosFiltrados.length}
                     </strong>{" "}
-                    productos seleccionados para control
+                    productos ·{" "}
+                    <strong className="text-[#2c3e50]">{unidadesFiltradas}</strong>{" "}
+                    unidades
                   </div>
                 </div>
 
@@ -699,7 +705,7 @@ export default function ControlStockRepuestos({
                 disabled={marcados.length === 0 || eliminando}
                 className="rounded-xl border border-[#e74c3c] bg-[#fdecea] px-3 py-2 text-sm font-semibold text-[#c0392b] disabled:opacity-40"
               >
-                Eliminar marcados ({marcados.length})
+                Eliminar marcados ({marcados.length} · {unidadesMarcadas} u.)
               </button>
             </div>
             {ultimoEscaneoMsg ? (
@@ -892,7 +898,9 @@ export default function ControlStockRepuestos({
                 <span className="font-bold text-[#7f8c8d]">
                   {statsConteo.pendientes}
                 </span>{" "}
-                pendientes
+                pendientes ·{" "}
+                <span className="font-bold text-[#2c3e50]">{unidadesEnConteo}</span>{" "}
+                unidades
                 {statsConteo.diferencias > 0 && (
                   <>
                     {" "}
@@ -1214,7 +1222,7 @@ export default function ControlStockRepuestos({
           <div className="w-full max-w-md rounded-2xl bg-white p-5 shadow-2xl">
             <h3 className="text-lg font-bold text-[#2c3e50]">Eliminar del stock</h3>
             <p className="mt-2 text-sm text-[#7f8c8d]">
-              Se borran {marcados.length} producto{marcados.length === 1 ? "" : "s"}. Sirve para sacarlos del sistema, por ejemplo si los vendiste al costo. No se puede deshacer.
+              Se borran {marcados.length} producto{marcados.length === 1 ? "" : "s"}, {unidadesMarcadas} unidad{unidadesMarcadas === 1 ? "" : "es"} en total. Sirve para sacarlos del sistema, por ejemplo si los vendiste al costo. No se puede deshacer.
             </p>
             <div className="mt-4 flex gap-2">
               <button
