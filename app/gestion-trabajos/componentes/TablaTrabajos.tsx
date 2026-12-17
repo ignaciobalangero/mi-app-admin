@@ -255,29 +255,12 @@ export default function TablaTrabajos({
     setTrabajoParaImprimir(null);
   };
 
-  const confirmarPago = async () => {
+  const confirmarPago = () => {
     if (!trabajoAConfirmarPago) return;
-    try {
-      const estadoAnterior = trabajoAConfirmarPago.estado;
-      const ref = doc(db, `negocios/${negocioID}/trabajos/${trabajoAConfirmarPago.firebaseId}`);
-      await updateDoc(ref, {
-        estado: "PAGADO",
-        ...payloadMarcasEstadoAlCambiar(trabajoAConfirmarPago, "PAGADO"),
-      });
-      await notificarWhatsappTrabajoSiConfigurado(
-        negocioID,
-        trabajoAConfirmarPago,
-        estadoAnterior,
-        "PAGADO"
-      );
-      setModalConfirmarPagoVisible(false);
-      setTrabajoAConfirmarPago(null);
-      await recargarTrabajos();
-      alert("✅ Trabajo marcado como pagado correctamente.");
-    } catch (error) {
-      console.error("Error marcando como pagado:", error);
-      alert("❌ No se pudo marcar como pagado.");
-    }
+    const trabajo = trabajoAConfirmarPago;
+    setModalConfirmarPagoVisible(false);
+    setTrabajoAConfirmarPago(null);
+    onPagar(trabajo);
   };
 
   const itemsPorPagina = 40;
@@ -585,6 +568,12 @@ export default function TablaTrabajos({
                           onChange={async (e) => {
                             const estadoAnterior = t.estado;
                             const nuevoEstado = e.target.value;
+
+                            if (nuevoEstado === "PAGADO") {
+                              e.target.value = estadoAnterior;
+                              onPagar(t);
+                              return;
+                            }
 
                             // Si se quiere pasar a REPARADO/ENTREGADO y no hay IMEI, pedí IMEI antes de cambiar.
                             if (requiereIMEI(nuevoEstado) && faltaIMEI(t)) {

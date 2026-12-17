@@ -779,6 +779,11 @@ const eliminarTrabajo = async () => {
                           onChange={async (e) => {
                             const estadoAnterior = t.estado;
                             const nuevoEstado = e.target.value;
+                            if (nuevoEstado === "PAGADO") {
+                              e.target.value = estadoAnterior;
+                              abrirModalPago(t);
+                              return;
+                            }
                             if (requiereIMEI(nuevoEstado) && faltaIMEI(t)) {
                               setTrabajoParaIMEI(t);
                               setEstadoAnteriorParaIMEI(estadoAnterior);

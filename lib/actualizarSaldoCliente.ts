@@ -183,6 +183,83 @@ export async function conSaldoCliente(
   }
 }
 
+/**
+ * Pago de una orden: el comprobante, el estado PAGADO y el saldo se escriben juntos.
+ * Lee el trabajo adentro de la operación, así no suma la deuda dos veces si ya estaba entregado.
+ * Si no está la ficha, no guarda nada.
+ */
+export async function registrarPagoOrden(args: {
+  negocioID: string;
+  trabajoId: string;
+  nombreCliente: string;
+  monto: number;
+  monedaPago: string;
+  pago: DocumentData;
+  pagoProveedor?: DocumentData | null;
+}): Promise<ResultadoActualizarSaldo & { pagoId?: string }> {
+  const negocioID = args.negocioID;
+  const trabajoId = String(args.trabajoId || "").trim();
+  const nombre = limpiarNombreClienteExacto(args.nombreCliente);
+  const monto = Number(args.monto);
+  const monedaPago = String(args.monedaPago || "ARS").trim().toUpperCase() === "USD" ? "USD" : "ARS";
+  if (!negocioID || !trabajoId || !nombre || !Number.isFinite(monto) || monto <= 0) {
+    return { ok: false, motivo: "sin_datos" };
+  }
+
+  const cliente = await encontrarClienteParaSaldo(negocioID, nombre);
+  if (!cliente) {
+    console.warn(`Cliente no encontrado para pago de orden: "${nombre}"`);
+    return { ok: false, motivo: "no_encontrado" };
+  }
+
+  const pagoRef = doc(collection(db, `negocios/${negocioID}/pagos`));
+  const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${trabajoId}`);
+  const proveedorRef = args.pagoProveedor
+    ? doc(collection(db, `negocios/${negocioID}/pagosProveedores`))
+    : null;
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const trabajoSnap = await tx.get(trabajoRef);
+      const clienteSnap = await tx.get(cliente.ref);
+      if (!trabajoSnap.exists()) throw new Error("El trabajo no existe");
+      if (!clienteSnap.exists()) throw new Error("Cliente no encontrado");
+
+      const data = trabajoSnap.data() || {};
+      const estado = String(data.estado || "").trim().toUpperCase();
+      const yaEnCuenta = estado === "ENTREGADO" || estado === "PAGADO";
+      const precio = Number(data.precio ?? 0);
+      const monedaTrabajo = String(data.moneda || "ARS").trim().toUpperCase() === "USD" ? "USD" : "ARS";
+
+      let deltaARS = monedaPago === "ARS" ? -monto : 0;
+      let deltaUSD = monedaPago === "USD" ? -monto : 0;
+      if (!yaEnCuenta && Number.isFinite(precio) && precio > 0) {
+        if (monedaTrabajo === "USD") deltaUSD += precio;
+        else deltaARS += precio;
+      }
+
+      tx.update(cliente.ref, {
+        saldoARS: increment(deltaARS),
+        saldoUSD: increment(deltaUSD),
+        ultimaActualizacion: serverTimestamp(),
+      });
+      tx.set(pagoRef, args.pago);
+      tx.update(trabajoRef, {
+        estado: "PAGADO",
+        estadoCuentaCorriente: "PAGADO",
+        fechaModificacion: new Date().toLocaleDateString("es-AR"),
+      });
+      if (proveedorRef && args.pagoProveedor) tx.set(proveedorRef, args.pagoProveedor);
+    });
+    return { ok: true, pagoId: pagoRef.id };
+  } catch (error) {
+    const detalle = error instanceof Error ? error.message : String(error);
+    console.error(`Error registrando pago de orden ${trabajoId}:`, error);
+    if (detalle === "Cliente no encontrado") return { ok: false, motivo: "no_encontrado", detalle };
+    return { ok: false, motivo: "error", detalle };
+  }
+}
+
 /** Suma (o resta) ARS/USD al saldo del cliente en Firebase. */
 export async function actualizarSaldoClienteNegocioDetalle(
   negocioID: string,

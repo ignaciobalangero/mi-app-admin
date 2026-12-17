@@ -3,8 +3,8 @@
 import { useState, useEffect } from "react";
 import { db } from "@/lib/firebase";
 import { notificarWhatsappTrabajoSiConfigurado } from "@/lib/whatsapp/notificarEstadoTrabajoCliente";
-import { collection, addDoc, doc, getDocs } from "firebase/firestore";
-import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
+import { collection, getDocs } from "firebase/firestore";
+import { registrarPagoOrden, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import { cotizacionNegocioCaja } from "@/lib/caja/cotizacionCaja";
 import { cotizacionVentaGeneral, montosPagoEnCuentaProveedor } from "@/lib/proveedores/cuentaProveedor";
 
@@ -114,6 +114,11 @@ export default function ModalPago({
 
   const handleGuardarPago = async () => {
     if (!pago.monto || !pago.formaPago || guardando) return;
+    const montoPrevisto = Number(pago.monto);
+    if (!Number.isFinite(montoPrevisto) || montoPrevisto <= 0) {
+      alert("El monto del pago no es válido. No guardé nada.");
+      return;
+    }
 
     setGuardando(true);
     
@@ -165,64 +170,52 @@ export default function ModalPago({
       };
 
       const estadoAnterior = trabajo.estado;
-      const yaEnCuenta = estadoAnterior === "ENTREGADO" || estadoAnterior === "PAGADO";
-      const precioNum = Number(trabajo.precio ?? 0);
-      const monedaTrabajo = trabajo.moneda || "ARS";
-      let deltaARS = pago.moneda === "ARS" ? -montoNumerico : 0;
-      let deltaUSD = pago.moneda === "USD" ? -montoNumerico : 0;
-      if (!yaEnCuenta && precioNum > 0) {
-        if (monedaTrabajo === "USD") deltaUSD += precioNum;
-        else deltaARS += precioNum;
-      }
+      const pagoProveedor =
+        proveedor && enCuenta && !("error" in enCuenta)
+          ? {
+              proveedorId: proveedor.id,
+              proveedorNombre: proveedor.nombre,
+              fecha: new Date().toLocaleDateString("es-AR"),
+              monto: enCuenta.monto,
+              montoUSD: enCuenta.montoUSD,
+              montoARSOriginal: enCuenta.montoARSOriginal,
+              cotizacion: cotizacionDeEsteProveedor,
+              forma: pago.formaPago,
+              referencia: `Pago desde trabajo: ${trabajo.trabajo}`,
+              notas: [
+                `Cliente: ${trabajo.cliente} - Modelo: ${trabajo.modelo}${pago.observaciones ? ` - ${pago.observaciones}` : ""}`,
+                enCuenta.notaConversion,
+              ]
+                .filter(Boolean)
+                .join(" · "),
+              fechaCreacion: new Date().toISOString(),
+            }
+          : null;
 
-      const pagoRef = doc(collection(db, `negocios/${negocioID}/pagos`));
-      const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${trabajo.firebaseId}`);
-      const movimiento = await conSaldoCliente(
+      const movimiento = await registrarPagoOrden({
         negocioID,
-        trabajo.cliente,
-        deltaARS,
-        deltaUSD,
-        (tx) => {
-          tx.set(pagoRef, pagoData);
-          tx.update(trabajoRef, {
-            estado: "PAGADO",
-            estadoCuentaCorriente: "PAGADO",
-            fechaModificacion: new Date().toLocaleDateString("es-AR"),
-          });
-        }
-      );
+        trabajoId: trabajo.firebaseId,
+        nombreCliente: trabajo.cliente,
+        monto: montoNumerico,
+        monedaPago: pago.moneda,
+        pago: pagoData,
+        pagoProveedor,
+      });
       if (!movimiento.ok) {
         alert(textoFalloSaldo(trabajo.cliente, movimiento.motivo, movimiento.detalle));
         return;
       }
 
-      if (proveedor && enCuenta && !("error" in enCuenta)) {
-        await addDoc(collection(db, `negocios/${negocioID}/pagosProveedores`), {
-          proveedorId: proveedor.id,
-          proveedorNombre: proveedor.nombre,
-          fecha: new Date().toLocaleDateString("es-AR"),
-          monto: enCuenta.monto,
-          montoUSD: enCuenta.montoUSD,
-          montoARSOriginal: enCuenta.montoARSOriginal,
-          cotizacion: cotizacionDeEsteProveedor,
-          forma: pago.formaPago,
-          referencia: `Pago desde trabajo: ${trabajo.trabajo}`,
-          notas: [
-            `Cliente: ${trabajo.cliente} - Modelo: ${trabajo.modelo}${pago.observaciones ? ` - ${pago.observaciones}` : ""}`,
-            enCuenta.notaConversion,
-          ]
-            .filter(Boolean)
-            .join(" · "),
-          fechaCreacion: new Date().toISOString(),
-        });
+      try {
+        await notificarWhatsappTrabajoSiConfigurado(
+          negocioID,
+          trabajo,
+          estadoAnterior,
+          "PAGADO"
+        );
+      } catch (error) {
+        console.error("Pago guardado, falló el aviso de WhatsApp:", error);
       }
-
-      await notificarWhatsappTrabajoSiConfigurado(
-        negocioID,
-        trabajo,
-        estadoAnterior,
-        "PAGADO"
-      );
 
       // 5. Mostrar éxito
       setGuardadoConExito(true);
