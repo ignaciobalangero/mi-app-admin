@@ -11,11 +11,10 @@ import {
   query,
   where,
   getDoc,
-  limit,
-  serverTimestamp,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { deltasSaldoAlAnularPagos } from "@/lib/ventas/eliminarVentaHelpers";
+import { actualizarSaldoClienteNegocioDetalle, conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import { calcularARSDesdeUSD } from "@/lib/ventas/pagoDualHelpers";
 import type { PagoConOrigen } from "../page";
 
@@ -37,37 +36,12 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
 
   // ⭐ Función para actualizar saldo del cliente
   const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-    if (!negocioID) return;
-
-    try {
-      const clientesSnap = await getDocs(
-        query(
-          collection(db, `negocios/${negocioID}/clientes`),
-          where("nombre", "==", nombreCliente),
-          limit(1)
-        )
-      );
-
-      if (clientesSnap.empty) {
-        console.log(`⚠️ Cliente no encontrado: ${nombreCliente}`);
-        return;
-      }
-
-      const clienteDoc = clientesSnap.docs[0];
-      const datosCliente = clienteDoc.data();
-
-      const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + Number(sumarARS);
-      const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + Number(sumarUSD);
-
-      await updateDoc(clienteDoc.ref, {
-        saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-        saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-        ultimaActualizacion: serverTimestamp()
-      });
-
-      console.log(`✅ Saldo actualizado: ${nombreCliente} | ARS ${sumarARS > 0 ? '+' : ''}${sumarARS} | USD ${sumarUSD > 0 ? '+' : ''}${sumarUSD}`);
-    } catch (error) {
-      console.error(`❌ Error actualizando saldo de ${nombreCliente}:`, error);
+    if (!negocioID) throw new Error("Sin negocio");
+    const r = await actualizarSaldoClienteNegocioDetalle(negocioID, nombreCliente, sumarARS, sumarUSD);
+    if (!r.ok) {
+      const texto = textoFalloSaldo(nombreCliente, r.motivo, r.detalle);
+      alert(texto);
+      throw new Error(texto);
     }
   };
 
@@ -122,9 +96,34 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
       
       const pagoData = pagoDocSnap.data();
       console.log("🔍 Datos del pago a eliminar:", pagoData);
-  
-      // 2. ✂️ ELIMINAR DE LA COLECCIÓN PRINCIPAL
-      await deleteDoc(pagoDocRef);
+
+      if (pagoData && pagoData.cliente) {
+        const { ars, usd } = deltasSaldoAlAnularPagos([
+          {
+            monto: Number(pagoData.monto ?? 0) || 0,
+            montoUSD: Number(pagoData.montoUSD ?? 0) || 0,
+            moneda: String(pagoData.moneda || ""),
+            tipoPago: String(pagoData.tipoPago || ""),
+            excluirDeCaja: Boolean(pagoData.excluirDeCaja),
+            detallesPago: pagoData.detallesPago ?? null,
+          },
+        ]);
+        const movimiento = await conSaldoCliente(
+          negocioID,
+          String(pagoData.cliente),
+          ars,
+          usd,
+          (tx) => {
+            tx.delete(pagoDocRef);
+          }
+        );
+        if (!movimiento.ok) {
+          alert(textoFalloSaldo(String(pagoData.cliente), movimiento.motivo, movimiento.detalle));
+          return;
+        }
+      } else {
+        await deleteDoc(pagoDocRef);
+      }
       console.log("✅ Pago eliminado de colección principal");
   
       // 3. 🏢 SI ERA PAGO A PROVEEDOR, ELIMINARLO TAMBIÉN DE pagosProveedores
@@ -166,25 +165,6 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
         }
       }
 
-      // 4. Devolver el crédito al saldo (ARS→USD usa equivalente en USD, no pesos brutos)
-      if (pagoData && pagoData.cliente) {
-        const { ars, usd } = deltasSaldoAlAnularPagos([
-          {
-            monto: Number(pagoData.monto ?? 0) || 0,
-            montoUSD: Number(pagoData.montoUSD ?? 0) || 0,
-            moneda: String(pagoData.moneda || ""),
-            tipoPago: String(pagoData.tipoPago || ""),
-            excluirDeCaja: Boolean(pagoData.excluirDeCaja),
-            detallesPago: pagoData.detallesPago ?? null,
-          },
-        ]);
-
-        if (ars !== 0 || usd !== 0) {
-          await actualizarSaldoCliente(pagoData.cliente, ars, usd);
-          console.log("💳 Saldo actualizado por eliminación de pago:", { ars, usd });
-        }
-      }
-  
       setMensaje("✅ Pago eliminado completamente");
       obtenerPagos();
     } catch (err) {

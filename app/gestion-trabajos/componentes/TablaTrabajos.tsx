@@ -3,7 +3,7 @@
 import { useRouter } from "next/navigation";
 import { DollarSign } from "lucide-react";
 import { useState, useEffect } from "react";
-import { doc, updateDoc, getDoc, getDocs, collection, query, where, limit, serverTimestamp } from "firebase/firestore";
+import { doc, updateDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import ModalAgregarRepuesto from "@/app/resumen/componentes/ModalRepuestos";
 import ModalEditar from "@/app/gestion-trabajos/componentes/ModalEditar";
@@ -19,6 +19,7 @@ import {
   trabajoEsGarantia,
   trabajoSinReparacion,
 } from "@/lib/trabajosFiltros";
+import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 
 interface Trabajo {
   firebaseId: string;
@@ -193,32 +194,33 @@ export default function TablaTrabajos({
     };
     if (imeiToSave) updates.imei = imeiToSave;
 
-    await updateDoc(ref, updates);
-
-    // ⭐ Lógica de actualización de saldos
     const estadosValidos = ["ENTREGADO", "PAGADO"];
     const estadoAnteriorValido = estadosValidos.includes(estadoAnterior);
     const nuevoEstadoValido = estadosValidos.includes(nuevoEstado);
-
     const precio = Number(trabajo.precio ?? 0);
     const moneda = trabajo.moneda || "ARS";
-
-    // CASO 1: Cambió de NO válido → válido (SUMA deuda)
+    let deltaARS = 0;
+    let deltaUSD = 0;
     if (!estadoAnteriorValido && nuevoEstadoValido && precio > 0) {
-      await actualizarSaldoCliente(
-        trabajo.cliente,
-        moneda === "ARS" ? precio : 0,
-        moneda === "USD" ? precio : 0
-      );
+      deltaARS = moneda === "ARS" ? precio : 0;
+      deltaUSD = moneda === "USD" ? precio : 0;
+    } else if (estadoAnteriorValido && !nuevoEstadoValido && precio > 0) {
+      deltaARS = moneda === "ARS" ? -precio : 0;
+      deltaUSD = moneda === "USD" ? -precio : 0;
     }
 
-    // CASO 2: Cambió de válido → NO válido (RESTA deuda)
-    if (estadoAnteriorValido && !nuevoEstadoValido && precio > 0) {
-      await actualizarSaldoCliente(
-        trabajo.cliente,
-        moneda === "ARS" ? -precio : 0,
-        moneda === "USD" ? -precio : 0
-      );
+    const movimiento = await conSaldoCliente(
+      negocioID,
+      trabajo.cliente,
+      deltaARS,
+      deltaUSD,
+      (tx) => {
+        tx.update(ref, updates);
+      }
+    );
+    if (!movimiento.ok) {
+      alert(textoFalloSaldo(trabajo.cliente, movimiento.motivo, movimiento.detalle));
+      return;
     }
 
     await notificarWhatsappTrabajoSiConfigurado(
@@ -236,41 +238,6 @@ export default function TablaTrabajos({
   const [trabajoParaFactura, setTrabajoParaFactura] = useState<Trabajo | null>(null);
   const [mostrarModalEmitirFactura, setMostrarModalEmitirFactura] = useState(false);
   const { facturacionElectronicaHabilitada } = useConfigFacturacion(negocioID);
-// ⭐ NUEVO: Función para actualizar saldo del cliente
-const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-  if (!negocioID) return;
-
-  try {
-    const clientesSnap = await getDocs(
-      query(
-        collection(db, `negocios/${negocioID}/clientes`),
-        where("nombre", "==", nombreCliente),
-        limit(1)
-      )
-    );
-
-    if (clientesSnap.empty) {
-      console.log(`⚠️ Cliente no encontrado: ${nombreCliente}`);
-      return;
-    }
-
-    const clienteDoc = clientesSnap.docs[0];
-    const datosCliente = clienteDoc.data();
-
-    const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + Number(sumarARS);
-    const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + Number(sumarUSD);
-
-    await updateDoc(clienteDoc.ref, {
-      saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-      saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-      ultimaActualizacion: serverTimestamp()
-    });
-
-    console.log(`✅ Saldo actualizado: ${nombreCliente} | ARS ${sumarARS > 0 ? '+' : ''}${sumarARS} | USD ${sumarUSD > 0 ? '+' : ''}${sumarUSD}`);
-  } catch (error) {
-    console.error(`❌ Error actualizando saldo de ${nombreCliente}:`, error);
-  }
-};
   const abrirModalConfirmarPago = (trabajo: Trabajo) => {
     setTrabajoAConfirmarPago(trabajo);
     setModalConfirmarPagoVisible(true);

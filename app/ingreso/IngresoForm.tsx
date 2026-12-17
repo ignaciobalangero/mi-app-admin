@@ -12,10 +12,10 @@ import {
   where,
   limit,
   updateDoc,
-  addDoc,
   serverTimestamp,
   onSnapshot,
 } from "firebase/firestore";
+import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import Header from "../Header";
 import RequireAuth from "../../lib/requireAuth";
 import { useAuthState } from "react-firebase-hooks/auth";
@@ -178,31 +178,6 @@ export default function IngresoForm() {
     }
     setMostrarModalPatron(false);
     setPatronTarget(null);
-  };
-
-  const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-    if (!negocioID) return;
-    try {
-      const clientesSnap = await getDocs(
-        query(
-          collection(db, `negocios/${negocioID}/clientes`),
-          where("nombre", "==", nombreCliente),
-          limit(1)
-        )
-      );
-      if (clientesSnap.empty) return;
-      const clienteDoc = clientesSnap.docs[0];
-      const datosCliente = clienteDoc.data();
-      const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + sumarARS;
-      const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + sumarUSD;
-      await updateDoc(clienteDoc.ref, {
-        saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-        saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-        ultimaActualizacion: serverTimestamp(),
-      });
-    } catch (error) {
-      console.error("Error actualizando saldo cliente:", error);
-    }
   };
 
   const calcularSaldoEquipo = (equipo: any) => {
@@ -976,29 +951,44 @@ export default function IngresoForm() {
     }
     const clienteNombre = trabajosGuardadosConAnticipo[0]?.cliente || form.cliente;
     try {
-      for (const t of trabajosGuardadosConAnticipo) {
-        const monto = Number(t.anticipo || 0);
-        if (monto <= 0) continue;
-        const pagoData = {
-          monto,
-          montoUSD: null,
-          moneda: "ARS",
-          forma: formaPagoAnticipo,
-          destino: "Anticipo",
-          tipoDestino: "cliente",
-          observaciones: `Anticipo ingreso - ${t.trabajo || ""} - ${t.modelo || ""}`,
-          fecha: new Date().toLocaleDateString("es-AR"),
-          fechaCompleta: new Date(),
-          cliente: t.cliente,
-          trabajoId: (t as any).firebaseId || t.id,
-          tipo: "ingreso",
-          negocioID,
-          trabajoDetalle: t.trabajo,
-          modeloDetalle: t.modelo,
-        };
-        await addDoc(collection(db, `negocios/${negocioID}/pagos`), pagoData);
+      const pagosAnticipo = trabajosGuardadosConAnticipo
+        .map((t) => {
+          const monto = Number(t.anticipo || 0);
+          if (monto <= 0) return null;
+          return {
+            monto,
+            montoUSD: null,
+            moneda: "ARS",
+            forma: formaPagoAnticipo,
+            destino: "Anticipo",
+            tipoDestino: "cliente",
+            observaciones: `Anticipo ingreso - ${t.trabajo || ""} - ${t.modelo || ""}`,
+            fecha: new Date().toLocaleDateString("es-AR"),
+            fechaCompleta: new Date(),
+            cliente: t.cliente,
+            trabajoId: (t as any).firebaseId || t.id,
+            tipo: "ingreso",
+            negocioID,
+            trabajoDetalle: t.trabajo,
+            modeloDetalle: t.modelo,
+          };
+        })
+        .filter((pago) => pago !== null);
+      const movimiento = await conSaldoCliente(
+        negocioID,
+        clienteNombre,
+        -totalAnticipoPendiente,
+        0,
+        (tx) => {
+          for (const pagoData of pagosAnticipo) {
+            tx.set(doc(collection(db, `negocios/${negocioID}/pagos`)), pagoData);
+          }
+        }
+      );
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(clienteNombre, movimiento.motivo, movimiento.detalle));
+        return;
       }
-      await actualizarSaldoCliente(clienteNombre, -totalAnticipoPendiente, 0);
       setMostrarModalMetodoPagoAnticipo(false);
       setFormaPagoAnticipo("");
       setTrabajosGuardadosConAnticipo([]);

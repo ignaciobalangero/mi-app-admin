@@ -1,7 +1,8 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { doc, updateDoc, getDocs, collection, getDoc, runTransaction, query, where, limit, serverTimestamp, type QueryDocumentSnapshot } from "firebase/firestore";
+import { doc, updateDoc, getDocs, collection, getDoc, runTransaction, query, where, limit, serverTimestamp, increment, type QueryDocumentSnapshot, type Transaction } from "firebase/firestore";
+import { textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import { db } from "@/lib/firebase";
 import { Combobox } from "@headlessui/react";
 import CampoFotosTrabajo from "@/components/CampoFotosTrabajo";
@@ -55,10 +56,6 @@ interface Props {
   onClose: () => void;
   onSave: () => Promise<void>;
   negocioID: string;
-}
-
-function roundSaldo(n: number): number {
-  return Number(Math.round(n * 100) / 100);
 }
 
 function montoPorMoneda(moneda: string, monto: number): { ars: number; usd: number } {
@@ -281,96 +278,54 @@ export default function ModalEditar({ trabajo, isOpen, onClose, onSave, negocioI
         : null;
       const clienteNuevoDoc = await buscarClienteDoc(negocioID, nombreNuevo);
 
-      if (clienteCambio && !clienteNuevoDoc) {
-        await updateDoc(trabajoRef, updatesTrabajo);
-        await onSave();
-        handleClose();
+      const faltaFicha =
+        (clienteCambio && (!clienteNuevoDoc || !clienteAnteriorDoc)) ||
+        (!clienteCambio && precioCambio && !clienteNuevoDoc);
+      if (faltaFicha) {
         alert(
-          `⚠️ Cliente "${nombreNuevo}" no encontrado en la agenda. Se actualizó el trabajo pero no se movió la deuda en cuenta corriente.`
+          textoFalloSaldo(
+            clienteCambio && !clienteNuevoDoc ? nombreNuevo : nombreAnterior
+          )
         );
         return;
       }
 
-      const refSaldo =
-        clienteCambio && clienteAnteriorDoc?.id === clienteNuevoDoc?.id
-          ? clienteNuevoDoc
-          : clienteCambio
-            ? null
-            : clienteNuevoDoc;
+      const moverSaldo = (
+        ref: NonNullable<typeof clienteNuevoDoc>,
+        ars: number,
+        usd: number,
+        transaction: Transaction
+      ) => {
+        if (ars === 0 && usd === 0) return;
+        transaction.update(ref.ref, {
+          saldoARS: increment(ars),
+          saldoUSD: increment(usd),
+          ultimaActualizacion: serverTimestamp(),
+        });
+      };
 
       await runTransaction(db, async (transaction) => {
-        type SaldoCliente = { saldoARS?: number; saldoUSD?: number };
+        transaction.update(trabajoRef, updatesTrabajo);
 
-        const transferirEntreClientes =
+        const cambiaDeCliente =
           clienteCambio &&
           clienteAnteriorDoc &&
           clienteNuevoDoc &&
           clienteAnteriorDoc.id !== clienteNuevoDoc.id;
 
-        const cargarSoloClienteNuevo =
-          clienteCambio && !clienteAnteriorDoc && clienteNuevoDoc;
-
-        const snapAnterior = transferirEntreClientes
-          ? await transaction.get(clienteAnteriorDoc!.ref)
-          : null;
-        const snapNuevo =
-          transferirEntreClientes || cargarSoloClienteNuevo
-            ? await transaction.get(clienteNuevoDoc!.ref)
-            : null;
-        const snapRefSaldo =
-          !transferirEntreClientes && !cargarSoloClienteNuevo && refSaldo && precioCambio
-            ? await transaction.get(refSaldo.ref)
-            : null;
-
-        transaction.update(trabajoRef, updatesTrabajo);
-
-        if (transferirEntreClientes && snapAnterior && snapNuevo) {
-          const datosAnterior = (snapAnterior.data() || {}) as SaldoCliente;
-          const datosNuevo = (snapNuevo.data() || {}) as SaldoCliente;
-          const { ars: restarARS, usd: restarUSD } = montoPorMoneda(moneda, precioAnterior);
-          const { ars: sumarARS, usd: sumarUSD } = montoPorMoneda(moneda, nuevoPrecio);
-
-          transaction.update(clienteAnteriorDoc!.ref, {
-            saldoARS: roundSaldo(Number(datosAnterior.saldoARS ?? 0) - restarARS),
-            saldoUSD: roundSaldo(Number(datosAnterior.saldoUSD ?? 0) - restarUSD),
-            ultimaActualizacion: serverTimestamp(),
-          });
-          transaction.update(clienteNuevoDoc!.ref, {
-            saldoARS: roundSaldo(Number(datosNuevo.saldoARS ?? 0) + sumarARS),
-            saldoUSD: roundSaldo(Number(datosNuevo.saldoUSD ?? 0) + sumarUSD),
-            ultimaActualizacion: serverTimestamp(),
-          });
+        if (cambiaDeCliente && clienteAnteriorDoc && clienteNuevoDoc) {
+          const quitar = montoPorMoneda(moneda, precioAnterior);
+          const poner = montoPorMoneda(moneda, nuevoPrecio);
+          moverSaldo(clienteAnteriorDoc, -quitar.ars, -quitar.usd, transaction);
+          moverSaldo(clienteNuevoDoc, poner.ars, poner.usd, transaction);
           return;
         }
 
-        if (cargarSoloClienteNuevo && snapNuevo) {
-          const datosNuevo = (snapNuevo.data() || {}) as SaldoCliente;
-          const { ars: sumarARS, usd: sumarUSD } = montoPorMoneda(moneda, nuevoPrecio);
-          transaction.update(clienteNuevoDoc!.ref, {
-            saldoARS: roundSaldo(Number(datosNuevo.saldoARS ?? 0) + sumarARS),
-            saldoUSD: roundSaldo(Number(datosNuevo.saldoUSD ?? 0) + sumarUSD),
-            ultimaActualizacion: serverTimestamp(),
-          });
-          return;
-        }
-
-        if (snapRefSaldo && refSaldo) {
-          const datosCliente = (snapRefSaldo.data() || {}) as SaldoCliente;
-          const delta = nuevoPrecio - precioAnterior;
-          const { ars: sumarARS, usd: sumarUSD } = montoPorMoneda(moneda, delta);
-          transaction.update(refSaldo.ref, {
-            saldoARS: roundSaldo(Number(datosCliente.saldoARS ?? 0) + sumarARS),
-            saldoUSD: roundSaldo(Number(datosCliente.saldoUSD ?? 0) + sumarUSD),
-            ultimaActualizacion: serverTimestamp(),
-          });
+        if (precioCambio && clienteNuevoDoc) {
+          const delta = montoPorMoneda(moneda, nuevoPrecio - precioAnterior);
+          moverSaldo(clienteNuevoDoc, delta.ars, delta.usd, transaction);
         }
       });
-
-      if (clienteCambio && !clienteAnteriorDoc) {
-        console.warn(
-          `⚠️ Cliente anterior "${nombreAnterior}" no encontrado. La deuda se cargó solo al cliente nuevo.`
-        );
-      }
 
       await onSave();
       handleClose();

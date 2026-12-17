@@ -15,14 +15,10 @@ import {
   deleteDoc,
   doc,
   getDoc,
-  updateDoc,
   query,
-  where,
   limit,
   orderBy,
   startAfter,
-  runTransaction,
-  serverTimestamp,
   type DocumentData,
   type QueryDocumentSnapshot,
 } from "firebase/firestore";
@@ -32,6 +28,7 @@ import PanelFiltrosOrdenes, {
   ESTADOS_GESTION,
 } from "@/components/PanelFiltrosOrdenes";
 import { trabajoSinCosto, trabajoSinPrecio, trabajoEsGarantia, trabajoSinReparacion } from "@/lib/trabajosFiltros";
+import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 
 interface Trabajo {
   firebaseId: string;
@@ -214,49 +211,19 @@ export default function GestionTrabajosPage() {
         (estadoNormalizado === "ENTREGADO" || estadoNormalizado === "PAGADO");
 
       if (debeActualizarSaldo) {
-        // 2. Buscar cliente: primero por "nombre" con trim; si no hay resultado, por coincidencia insensible (campo "nombre" o "cliente")
-        const clientesRef = collection(db, `negocios/${negocioID}/clientes`);
-        let clientesSnap = await getDocs(
-          query(clientesRef, where("nombre", "==", nombreBuscado), limit(1))
+        const moneda = (trabajoData.moneda?.toString().trim().toUpperCase()) || "ARS";
+        const movimiento = await conSaldoCliente(
+          negocioID,
+          nombreBuscado,
+          moneda === "ARS" ? -precioNum : 0,
+          moneda === "USD" ? -precioNum : 0,
+          (tx) => {
+            tx.delete(trabajoRef);
+          }
         );
-        let clienteDoc = clientesSnap.empty ? null : clientesSnap.docs[0];
-        if (!clienteDoc && nombreBuscado) {
-          const todosSnap = await getDocs(query(clientesRef, limit(500)));
-          const nombreLower = nombreBuscado.toLowerCase();
-          clienteDoc = todosSnap.docs.find((d) => {
-            const data = d.data();
-            const n = (data.nombre ?? data.cliente ?? "").trim();
-            return n.toLowerCase() === nombreLower;
-          }) ?? null;
-        }
-        if (!clienteDoc) {
-          console.warn(`⚠️ Cliente no encontrado: "${nombreBuscado}". Se borra solo el trabajo.`);
-          await deleteDoc(trabajoRef);
-        } else {
-          const clienteRef = clienteDoc.ref;
-          const moneda = (trabajoData.moneda?.toString().trim().toUpperCase()) || "ARS";
-          const restarARS = moneda === "ARS" ? -precioNum : 0;
-          const restarUSD = moneda === "USD" ? -precioNum : 0;
-
-          await runTransaction(db, async (transaction) => {
-            const clienteSnap = await transaction.get(clienteRef);
-            const datosCliente = (clienteSnap.data() || {}) as { saldoARS?: number; saldoUSD?: number };
-            const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + restarARS;
-            const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + restarUSD;
-
-            console.log("DATO CLIENTE EN DB:", datosCliente.saldoARS, datosCliente.saldoUSD);
-            console.log("MONTO A RESTAR:", precioNum, "| restarARS:", restarARS, "restarUSD:", restarUSD);
-            console.log("CALCULO FINAL ARS:", nuevoSaldoARS, "| USD:", nuevoSaldoUSD);
-            console.log("clienteRef (mismo en get y update):", clienteRef.path);
-
-            transaction.delete(trabajoRef);
-            transaction.update(clienteRef, {
-              saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-              saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-              ultimaActualizacion: serverTimestamp()
-            });
-          });
-          console.log('✅ Saldo actualizado por eliminación de trabajo (transacción atómica)');
+        if (!movimiento.ok) {
+          alert(textoFalloSaldo(nombreBuscado, movimiento.motivo, movimiento.detalle));
+          return;
         }
       } else {
         console.log("Saldo no afectado porque el estado es:", trabajoData.estado);
@@ -273,42 +240,6 @@ export default function GestionTrabajosPage() {
         console.error("[eliminarTrabajo Gestión] Stack:", error.stack);
       }
       alert("No se pudo eliminar el trabajo. Intenta nuevamente.");
-    }
-  };
-  
-  // ⭐ NUEVA FUNCIÓN: Actualizar saldo del cliente
-  const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-    if (!negocioID) return;
-  
-    try {
-      const clientesSnap = await getDocs(
-        query(
-          collection(db, `negocios/${negocioID}/clientes`),
-          where("nombre", "==", nombreCliente),
-          limit(1)
-        )
-      );
-  
-      if (clientesSnap.empty) {
-        console.log(`⚠️ Cliente no encontrado: ${nombreCliente}`);
-        return;
-      }
-  
-      const clienteDoc = clientesSnap.docs[0];
-      const datosCliente = clienteDoc.data();
-  
-      const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + Number(sumarARS);
-      const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + Number(sumarUSD);
-  
-      await updateDoc(clienteDoc.ref, {
-        saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-        saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-        ultimaActualizacion: serverTimestamp()
-      });
-  
-      console.log(`✅ Saldo actualizado: ${nombreCliente} | ARS ${sumarARS > 0 ? '+' : ''}${sumarARS} | USD ${sumarUSD > 0 ? '+' : ''}${sumarUSD}`);
-    } catch (error) {
-      console.error(`❌ Error actualizando saldo de ${nombreCliente}:`, error);
     }
   };
 

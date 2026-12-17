@@ -7,11 +7,13 @@ import {
   increment,
   limit,
   query,
+  runTransaction,
   serverTimestamp,
   updateDoc,
   where,
   type DocumentData,
   type DocumentReference,
+  type Transaction,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { creditoCuentaDePago } from "@/lib/ventas/pagoDualHelpers";
@@ -129,6 +131,56 @@ export function deudaVentaPorMoneda(venta: {
   }
 
   return { totalARS: 0, totalUSD: 0 };
+}
+
+export function textoFalloSaldo(nombre: string, motivo?: string, detalle?: string): string {
+  if (motivo === "no_encontrado" || motivo === "sin_datos") {
+    return `No encontré al cliente "${nombre}" en la agenda. No guardé el cambio, así la cuenta no queda desfasada. El nombre tiene que ser el de la ficha.`;
+  }
+  return `No pude actualizar la cuenta de "${nombre}". ${detalle || "Reintentá."}`.trim();
+}
+
+/**
+ * Mueve el saldo con increment, para que otro cobro al mismo tiempo no lo pise,
+ * y en la misma operación escribe lo que pase `escribir`. Si no hay ficha, no escribe nada.
+ * `escribir` solo puede hacer escrituras: los get van antes.
+ */
+export async function conSaldoCliente(
+  negocioID: string,
+  nombreCliente: string,
+  sumarARS: number,
+  sumarUSD: number,
+  escribir: (tx: Transaction) => void,
+  clienteId?: string
+): Promise<ResultadoActualizarSaldo> {
+  const nombre = limpiarNombreClienteExacto(nombreCliente);
+  const id = String(clienteId ?? "").trim();
+  const mueve = sumarARS !== 0 || sumarUSD !== 0;
+  if (!negocioID || (mueve && !nombre && !id)) return { ok: false, motivo: "sin_datos" };
+
+  const cliente = mueve ? await encontrarClienteParaSaldo(negocioID, nombre, id) : null;
+  if (mueve && !cliente) {
+    console.warn(`Cliente no encontrado para saldo: "${nombre}" id=${id || "—"}`);
+    return { ok: false, motivo: "no_encontrado" };
+  }
+
+  try {
+    await runTransaction(db, async (tx) => {
+      if (cliente && mueve) {
+        tx.update(cliente.ref, {
+          saldoARS: increment(Number(sumarARS)),
+          saldoUSD: increment(Number(sumarUSD)),
+          ultimaActualizacion: serverTimestamp(),
+        });
+      }
+      escribir(tx);
+    });
+    return { ok: true };
+  } catch (error) {
+    const detalle = error instanceof Error ? error.message : String(error);
+    console.error(`Error actualizando saldo de ${nombre || id}:`, error);
+    return { ok: false, motivo: "error", detalle };
+  }
 }
 
 /** Suma (o resta) ARS/USD al saldo del cliente en Firebase. */

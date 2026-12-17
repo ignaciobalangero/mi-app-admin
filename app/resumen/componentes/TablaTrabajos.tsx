@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { doc, updateDoc, deleteDoc, getDoc, runTransaction, query, collection, where, getDocs, limit, serverTimestamp } from "firebase/firestore";
+import { doc, updateDoc, deleteDoc, getDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import ModalRepuestos from "./ModalRepuestos";
 import ModalPago from "./ModalPago";
@@ -17,6 +17,7 @@ import {
   trabajoEsGarantia,
   trabajoSinReparacion,
 } from "@/lib/trabajosFiltros";
+import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 
 interface Trabajo {
   firebaseId: string;
@@ -238,64 +239,22 @@ export default function TablaTrabajos({
       return;
     }
 
-    const nombreBuscado = String(trabajo.cliente ?? "").trim();
-    const clientesRef = collection(db, `negocios/${negocioID}/clientes`);
-    let clientesSnap = await getDocs(
-      query(clientesRef, where("nombre", "==", nombreBuscado), limit(1))
+    const movimiento = await conSaldoCliente(
+      negocioID,
+      String(trabajo.cliente ?? ""),
+      deltaARS,
+      deltaUSD,
+      (tx) => {
+        tx.update(trabajoRef, payloadTrabajo);
+      }
     );
-    let clienteDoc = clientesSnap.empty ? null : clientesSnap.docs[0];
-
-    if (!clienteDoc && nombreBuscado) {
-      const todosSnap = await getDocs(query(clientesRef, limit(500)));
-      const nombreLower = nombreBuscado.toLowerCase();
-      clienteDoc =
-        todosSnap.docs.find((d) => {
-          const data = d.data();
-          const n = (data.nombre ?? data.cliente ?? "").trim();
-          return n.toLowerCase() === nombreLower;
-        }) ?? null;
-    }
-
-    if (!clienteDoc) {
-      await updateDoc(trabajoRef, payloadTrabajo);
-      await avisarWhatsapp();
-      await onRecargar();
-      console.warn(`⚠️ Cliente no encontrado: "${nombreBuscado}". Solo se actualizó el estado.`);
+    if (!movimiento.ok) {
+      alert(textoFalloSaldo(String(trabajo.cliente ?? ""), movimiento.motivo, movimiento.detalle));
       return;
     }
 
-    const clienteRef = clienteDoc.ref;
-
-    try {
-      await runTransaction(db, async (transaction) => {
-        const clienteSnap = await transaction.get(clienteRef);
-        const datosCliente = (clienteSnap.data() || {}) as {
-          saldoARS?: number;
-          saldoUSD?: number;
-        };
-
-        const saldoActualARS = Number(datosCliente.saldoARS ?? 0);
-        const saldoActualUSD = Number(datosCliente.saldoUSD ?? 0);
-
-        const nuevoSaldoARS = Number(Math.round((saldoActualARS + deltaARS) * 100) / 100);
-        const nuevoSaldoUSD = Number(Math.round((saldoActualUSD + deltaUSD) * 100) / 100);
-
-        transaction.update(trabajoRef, payloadTrabajo);
-        transaction.update(clienteRef, {
-          saldoARS: nuevoSaldoARS,
-          saldoUSD: nuevoSaldoUSD,
-          ultimaActualizacion: serverTimestamp(),
-        });
-      });
-
-      await avisarWhatsapp();
-      await onRecargar();
-    } catch (error) {
-      console.error("[Cambio estado] Error:", error);
-      await updateDoc(trabajoRef, payloadTrabajo);
-      await avisarWhatsapp();
-      await onRecargar();
-    }
+    await avisarWhatsapp();
+    await onRecargar();
   };
 
   const ITEMS_POR_PAGINA = 40;
@@ -314,41 +273,6 @@ export default function TablaTrabajos({
   // ========================================
   // FUNCIONES
   // ========================================
-// ⭐ NUEVO: Función para actualizar saldo del cliente
-const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-  if (!negocioID) return;
-
-  try {
-    const clientesSnap = await getDocs(
-      query(
-        collection(db, `negocios/${negocioID}/clientes`),
-        where("nombre", "==", nombreCliente),
-        limit(1)
-      )
-    );
-
-    if (clientesSnap.empty) {
-      console.log(`⚠️ Cliente no encontrado: ${nombreCliente}`);
-      return;
-    }
-
-    const clienteDoc = clientesSnap.docs[0];
-    const datosCliente = clienteDoc.data();
-
-    const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + Number(sumarARS);
-    const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + Number(sumarUSD);
-
-    await updateDoc(clienteDoc.ref, {
-      saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-      saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-      ultimaActualizacion: serverTimestamp()
-    });
-
-    console.log(`✅ Saldo actualizado: ${nombreCliente} | ARS ${sumarARS > 0 ? '+' : ''}${sumarARS} | USD ${sumarUSD > 0 ? '+' : ''}${sumarUSD}`);
-  } catch (error) {
-    console.error(`❌ Error actualizando saldo de ${nombreCliente}:`, error);
-  }
-};
 const actualizarCampo = async (firebaseId: string, campo: "precio" | "costo", valor: number) => {
   const trabajoActual = trabajos.find(t => t.firebaseId === firebaseId);
   if (!trabajoActual || !negocioID) return;
@@ -373,63 +297,24 @@ const actualizarCampo = async (firebaseId: string, campo: "precio" | "costo", va
     return;
   }
 
-  const nombreBuscado = String(trabajoActual.cliente ?? "").trim();
-  const clientesRef = collection(db, `negocios/${negocioID}/clientes`);
-  let clientesSnap = await getDocs(
-    query(clientesRef, where("nombre", "==", nombreBuscado), limit(1))
-  );
-  let clienteDoc = clientesSnap.empty ? null : clientesSnap.docs[0];
-  if (!clienteDoc && nombreBuscado) {
-    const todosSnap = await getDocs(query(clientesRef, limit(500)));
-    const nombreLower = nombreBuscado.toLowerCase();
-    clienteDoc = todosSnap.docs.find((d) => {
-      const data = d.data();
-      const n = (data.nombre ?? data.cliente ?? "").trim();
-      return n.toLowerCase() === nombreLower;
-    }) ?? null;
-  }
-  if (!clienteDoc) {
-    await updateDoc(trabajoRef, {
-      precio: valorNum,
-      ultimaActualizacion: new Date().toISOString()
-    });
-    console.warn(`⚠️ Cliente no encontrado: "${nombreBuscado}". Solo se actualizó el precio.`);
-    return;
-  }
-
-  const clienteRef = clienteDoc.ref;
   const delta = valorNum - precioAnterior;
-
-  try {
-    await runTransaction(db, async (transaction) => {
-      const clienteSnap = await transaction.get(clienteRef);
-      const datosCliente = (clienteSnap.data() || {}) as { saldoARS?: number; saldoUSD?: number };
-      const saldoActualARS = Number(datosCliente.saldoARS ?? 0);
-      const saldoActualUSD = Number(datosCliente.saldoUSD ?? 0);
-      const sumarARS = moneda === "ARS" ? delta : 0;
-      const sumarUSD = moneda === "USD" ? delta : 0;
-      const nuevoSaldoARS = Number(Math.round((saldoActualARS + sumarARS) * 100) / 100);
-      const nuevoSaldoUSD = Number(Math.round((saldoActualUSD + sumarUSD) * 100) / 100);
-
-      console.log("DATO CLIENTE EN DB:", datosCliente.saldoARS, datosCliente.saldoUSD);
-      console.log("Cambio precio:", precioAnterior, "→", valorNum, "| delta:", delta, "| moneda:", moneda);
-      console.log("CALCULO FINAL ARS:", nuevoSaldoARS, "| USD:", nuevoSaldoUSD);
-
-      transaction.update(trabajoRef, {
+  const movimiento = await conSaldoCliente(
+    negocioID,
+    String(trabajoActual.cliente ?? ""),
+    moneda === "ARS" ? delta : 0,
+    moneda === "USD" ? delta : 0,
+    (tx) => {
+      tx.update(trabajoRef, {
         precio: valorNum,
-        ultimaActualizacion: new Date().toISOString()
+        ultimaActualizacion: new Date().toISOString(),
       });
-      transaction.update(clienteRef, {
-        saldoARS: nuevoSaldoARS,
-        saldoUSD: nuevoSaldoUSD,
-        ultimaActualizacion: serverTimestamp()
-      });
-    });
-    console.log(`💳 Saldo actualizado por cambio de precio: ${precioAnterior} → ${valorNum}`);
-  } catch (error) {
-    console.error("%c[actualizarCampo] FALLO TRANSACCIÓN", "color: red; font-weight: bold;");
-    console.error("[actualizarCampo] Error:", error);
-    await updateDoc(trabajoRef, { precio: valorNum, ultimaActualizacion: new Date().toISOString() });
+    }
+  );
+  if (!movimiento.ok) {
+    setTrabajos((prev) =>
+      prev.map((t) => (t.firebaseId === firebaseId ? { ...t, precio: precioAnterior } : t))
+    );
+    alert(textoFalloSaldo(String(trabajoActual.cliente ?? ""), movimiento.motivo, movimiento.detalle));
   }
 };
 
@@ -470,50 +355,21 @@ const eliminarTrabajo = async () => {
       (estadoNormalizado === "ENTREGADO" || estadoNormalizado === "PAGADO");
 
     if (debeActualizarSaldo) {
-      // 2. Buscar cliente: primero por "nombre" con trim; si no hay resultado, por coincidencia insensible a mayúsculas/espacios (campo "nombre" o "cliente")
-      const clientesRef = collection(db, `negocios/${negocioID}/clientes`);
-      let clientesSnap = await getDocs(
-        query(clientesRef, where("nombre", "==", nombreBuscado), limit(1))
+      const moneda = (trabajoData.moneda?.toString().trim().toUpperCase()) || "ARS";
+      const movimiento = await conSaldoCliente(
+        negocioID,
+        nombreBuscado,
+        moneda === "ARS" ? -precioNum : 0,
+        moneda === "USD" ? -precioNum : 0,
+        (tx) => {
+          tx.delete(trabajoRef);
+        }
       );
-      let clienteDoc = clientesSnap.empty ? null : clientesSnap.docs[0];
-      if (!clienteDoc && nombreBuscado) {
-        const todosSnap = await getDocs(query(clientesRef, limit(500)));
-        const nombreLower = nombreBuscado.toLowerCase();
-        clienteDoc = todosSnap.docs.find((d) => {
-          const data = d.data();
-          const n = (data.nombre ?? data.cliente ?? "").trim();
-          return n.toLowerCase() === nombreLower;
-        }) ?? null;
-      }
-      if (!clienteDoc) {
-        console.warn(`⚠️ Cliente no encontrado: "${nombreBuscado}". Se borra solo el trabajo.`);
-        await deleteDoc(trabajoRef);
-      } else {
-        const clienteRef = clienteDoc.ref;
-        const moneda = (trabajoData.moneda?.toString().trim().toUpperCase()) || "ARS";
-        const restarARS = moneda === "ARS" ? -precioNum : 0;
-        const restarUSD = moneda === "USD" ? -precioNum : 0;
-
-        // 3. Transacción atómica: leer saldo actual → borrar trabajo → actualizar saldo (mismo clienteRef en get y update)
-        await runTransaction(db, async (transaction) => {
-          const clienteSnap = await transaction.get(clienteRef);
-          const datosCliente = (clienteSnap.data() || {}) as { saldoARS?: number; saldoUSD?: number };
-          const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + restarARS;
-          const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + restarUSD;
-
-          console.log("DATO CLIENTE EN DB:", datosCliente.saldoARS, datosCliente.saldoUSD);
-          console.log("MONTO A RESTAR:", precioNum, "| restarARS:", restarARS, "restarUSD:", restarUSD);
-          console.log("CALCULO FINAL ARS:", nuevoSaldoARS, "| USD:", nuevoSaldoUSD);
-          console.log("clienteRef (mismo en get y update):", clienteRef.path);
-
-          transaction.delete(trabajoRef);
-          transaction.update(clienteRef, {
-            saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-            saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-            ultimaActualizacion: serverTimestamp()
-          });
-        });
-        console.log('✅ Saldo actualizado por eliminación de trabajo (transacción atómica)');
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(nombreBuscado, movimiento.motivo, movimiento.detalle));
+        setMostrarConfirmarEliminar(false);
+        setTrabajoAEliminar(null);
+        return;
       }
     } else {
       console.log("Saldo no afectado porque el estado es:", trabajoData.estado);

@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { collection, addDoc, doc, updateDoc, getDocs, query, where, limit, serverTimestamp } from "firebase/firestore";
+import { collection, addDoc, doc, updateDoc, getDocs } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { cotizacionNegocioCaja } from "@/lib/caja/cotizacionCaja";
 import { cotizacionVentaGeneral, montosPagoEnCuentaProveedor } from "@/lib/proveedores/cuentaProveedor";
@@ -11,6 +11,7 @@ import {
   esVentaSoloARS,
   esVentaSoloUSD,
 } from "@/lib/ventas/pagoDualHelpers";
+import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import {
   impactoClienteDePago,
   listarVentasPendientesCliente,
@@ -234,42 +235,6 @@ export default function ModalPago({
       : 0;
   const proveedorElegido = proveedores.find((p) => p.nombre === pago.proveedorSeleccionado);
 
-  // ⭐ NUEVO: Función para actualizar saldo del cliente
-  const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-    if (!negocioID) return;
-
-    try {
-      const clientesSnap = await getDocs(
-        query(
-          collection(db, `negocios/${negocioID}/clientes`),
-          where("nombre", "==", nombreCliente),
-          limit(1)
-        )
-      );
-
-      if (clientesSnap.empty) {
-        console.log(`⚠️ Cliente no encontrado: ${nombreCliente}`);
-        return;
-      }
-
-      const clienteDoc = clientesSnap.docs[0];
-      const datosCliente = clienteDoc.data();
-
-      const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + Number(sumarARS);
-      const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + Number(sumarUSD);
-
-      await updateDoc(clienteDoc.ref, {
-        saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-        saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-        ultimaActualizacion: serverTimestamp()
-      });
-
-      console.log(`✅ Saldo actualizado: ${nombreCliente} | ARS ${sumarARS > 0 ? '+' : ''}${sumarARS} | USD ${sumarUSD > 0 ? '+' : ''}${sumarUSD}`);
-    } catch (error) {
-      console.error(`❌ Error actualizando saldo de ${nombreCliente}:`, error);
-    }
-  };
-
   const handlePagoChange = (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) => {
     const { name, value } = e.target;
     if (name === "monto") {
@@ -398,7 +363,20 @@ export default function ModalPago({
         ...(impacto ? { detallesPago: impacto.detallesPago } : {}),
       };
 
-      await addDoc(collection(db, `negocios/${negocioID}/pagos`), pagoData);
+      const pagoRef = doc(collection(db, `negocios/${negocioID}/pagos`));
+      const movimiento = await conSaldoCliente(
+        negocioID,
+        clienteSeleccionado.cliente,
+        impacto ? impacto.ars : pago.moneda === "ARS" ? -montoNumerico : 0,
+        impacto ? impacto.usd : pago.moneda === "USD" ? -montoNumerico : 0,
+        (tx) => {
+          tx.set(pagoRef, pagoData);
+        }
+      );
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(clienteSeleccionado.cliente, movimiento.motivo, movimiento.detalle));
+        return;
+      }
 
       if (proveedor && enCuenta && !("error" in enCuenta)) {
         await addDoc(collection(db, `negocios/${negocioID}/pagosProveedores`), {
@@ -416,11 +394,6 @@ export default function ModalPago({
         });
       }
 
-      await actualizarSaldoCliente(
-        clienteSeleccionado.cliente,
-        impacto ? impacto.ars : pago.moneda === "ARS" ? -montoNumerico : 0,
-        impacto ? impacto.usd : pago.moneda === "USD" ? -montoNumerico : 0
-      );
       if (ventaAplicar) {
         await sincronizarVentaTrasPago(negocioID, ventaAplicar.id);
       }

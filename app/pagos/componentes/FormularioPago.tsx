@@ -10,12 +10,11 @@ import {
  updateDoc,
  doc,
  deleteDoc,
- serverTimestamp,
  query,
  where,
- limit,
 } from "firebase/firestore";
 import { deltasSaldoAlAnularPagos } from "@/lib/ventas/eliminarVentaHelpers";
+import { actualizarSaldoClienteNegocioDetalle, conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import {
   impactoClienteDePago,
   listarVentasPendientesCliente,
@@ -91,37 +90,12 @@ export default function FormularioPago({ negocioID, setPagos }: Props) {
  };
 // ⭐ NUEVO: Función para actualizar saldo del cliente
 const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-  if (!negocioID) return;
-
-  try {
-    const clientesSnap = await getDocs(
-      query(
-        collection(db, `negocios/${negocioID}/clientes`),
-        where("nombre", "==", nombreCliente),
-        limit(1)
-      )
-    );
-
-    if (clientesSnap.empty) {
-      console.log(`⚠️ Cliente no encontrado: ${nombreCliente}`);
-      return;
-    }
-
-    const clienteDoc = clientesSnap.docs[0];
-    const datosCliente = clienteDoc.data();
-
-    const nuevoSaldoARS = Number(datosCliente.saldoARS ?? 0) + Number(sumarARS);
-    const nuevoSaldoUSD = Number(datosCliente.saldoUSD ?? 0) + Number(sumarUSD);
-
-    await updateDoc(clienteDoc.ref, {
-      saldoARS: Number(Math.round(nuevoSaldoARS * 100) / 100),
-      saldoUSD: Number(Math.round(nuevoSaldoUSD * 100) / 100),
-      ultimaActualizacion: serverTimestamp()
-    });
-
-    console.log(`✅ Saldo actualizado: ${nombreCliente} | ARS ${sumarARS > 0 ? '+' : ''}${sumarARS} | USD ${sumarUSD > 0 ? '+' : ''}${sumarUSD}`);
-  } catch (error) {
-    console.error(`❌ Error actualizando saldo de ${nombreCliente}:`, error);
+  if (!negocioID) throw new Error("Sin negocio");
+  const r = await actualizarSaldoClienteNegocioDetalle(negocioID, nombreCliente, sumarARS, sumarUSD);
+  if (!r.ok) {
+    const texto = textoFalloSaldo(nombreCliente, r.motivo, r.detalle);
+    alert(texto);
+    throw new Error(texto);
   }
 };
  // Opciones predefinidas para forma de pago
@@ -353,15 +327,32 @@ const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, s
    };
 
    try {
+    const deltaARS = impacto ? impacto.ars : moneda === "ARS" ? -monto : 0;
+    const deltaUSD = impacto ? impacto.usd : moneda === "USD" ? -monto : 0;
     let docRef;
     if (editandoId) {
+      await actualizarSaldoCliente(cliente, deltaARS, deltaUSD);
       docRef = doc(db, `negocios/${negocioID}/pagos`, editandoId);
       await updateDoc(docRef, nuevoPago);
       setEditandoId(null);
       setMensaje("✅ Pago actualizado con éxito");
     } else {
-      // Guardar en la colección principal de pagos
-      docRef = await addDoc(collection(db, `negocios/${negocioID}/pagos`), nuevoPago);
+      const pagoRef = doc(collection(db, `negocios/${negocioID}/pagos`));
+      const movimiento = await conSaldoCliente(
+        negocioID,
+        cliente,
+        deltaARS,
+        deltaUSD,
+        (tx) => {
+          tx.set(pagoRef, nuevoPago);
+        }
+      );
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(cliente, movimiento.motivo, movimiento.detalle));
+        setMensaje("❌ No se guardó el pago");
+        return;
+      }
+      docRef = pagoRef;
       
       // 🆕 SI ES PAGO A PROVEEDOR, TAMBIÉN GUARDARLO EN pagosProveedores
       if (proveedorCuenta && enCuenta && !("error" in enCuenta)) {
@@ -390,11 +381,6 @@ const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, s
       // 🚀 NUEVA FUNCIONALIDAD: Marcar trabajos como pagados
       await marcarTrabajosComoPagados(monto, moneda);
     }
-    await actualizarSaldoCliente(
-      cliente,
-      impacto ? impacto.ars : moneda === "ARS" ? -monto : 0,
-      impacto ? impacto.usd : moneda === "USD" ? -monto : 0
-    );
     if (ventaAplicar) {
       await sincronizarVentaTrasPago(negocioID, ventaAplicar.id);
     }
@@ -440,9 +426,29 @@ const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, s
       pagoData = pagoDoc.docs[0].data();
     }
 
-    // 2. Eliminar de la colección principal
     const ref1 = doc(db, `negocios/${negocioID}/pagos`, id);
-    await deleteDoc(ref1);
+    if (pagoData) {
+      const { ars, usd } = deltasSaldoAlAnularPagos([
+        {
+          monto: Number(pagoData.monto ?? 0) || 0,
+          montoUSD: Number(pagoData.montoUSD ?? 0) || 0,
+          moneda: String(pagoData.moneda || ""),
+          tipoPago: String(pagoData.tipoPago || ""),
+          excluirDeCaja: Boolean(pagoData.excluirDeCaja),
+          detallesPago: pagoData.detallesPago ?? null,
+        },
+      ]);
+      const movimiento = await conSaldoCliente(negocioID, cliente, ars, usd, (tx) => {
+        tx.delete(ref1);
+      });
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(cliente, movimiento.motivo, movimiento.detalle));
+        setMensaje("❌ No se eliminó el pago");
+        return;
+      }
+    } else {
+      await deleteDoc(ref1);
+    }
 
     // 3. 🆕 SI ERA PAGO A PROVEEDOR, ELIMINARLO TAMBIÉN DE pagosProveedores
     if (pagoData && pagoData.tipoDestino === "proveedor" && pagoData.proveedorDestino) {
@@ -469,23 +475,6 @@ const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, s
 
     // 4. Actualizar la lista de pagos
     const snap = await getDocs(collection(db, `negocios/${negocioID}/pagos`));
-    // Devolver crédito al saldo (ARS→USD: equivalente en USD, no pesos brutos)
-    if (pagoData) {
-      const { ars, usd } = deltasSaldoAlAnularPagos([
-        {
-          monto: Number(pagoData.monto ?? 0) || 0,
-          montoUSD: Number(pagoData.montoUSD ?? 0) || 0,
-          moneda: String(pagoData.moneda || ""),
-          tipoPago: String(pagoData.tipoPago || ""),
-          excluirDeCaja: Boolean(pagoData.excluirDeCaja),
-          detallesPago: pagoData.detallesPago ?? null,
-        },
-      ]);
-      if (ars !== 0 || usd !== 0) {
-        await actualizarSaldoCliente(cliente, ars, usd);
-        console.log("💳 Saldo actualizado por eliminación de pago:", { ars, usd });
-      }
-    }
     const pagosActualizados = snap.docs.map((doc) => ({
       id: doc.id,
       ...doc.data(),

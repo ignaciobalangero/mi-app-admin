@@ -134,7 +134,7 @@ export default function RecalcularSaldosPage() {
           if (clienteDe(pago) !== clienteDoc.id) return;
 
           const det = pago.detallesPago as
-            | { tipo?: string; montoUSDEquivalente?: number }
+            | { tipo?: string; montoUSDEquivalente?: number; montoARSEquivalente?: number }
             | undefined;
 
           if (det?.tipo === "ARS_a_USD") {
@@ -142,6 +142,15 @@ export default function RecalcularSaldosPage() {
             if (eq > 0) {
               pagosUSD += eq;
               console.log(`  → ARS→USD: +${eq} USD (no suma ARS bruto)`);
+            }
+            return;
+          }
+
+          if (det?.tipo === "USD_a_ARS") {
+            const eq = Number(det.montoARSEquivalente) || 0;
+            if (eq > 0) {
+              pagosARS += eq;
+              console.log(`  → USD→ARS: +${eq} ARS (no suma USD físico)`);
             }
             return;
           }
