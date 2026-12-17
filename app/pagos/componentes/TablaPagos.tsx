@@ -14,6 +14,7 @@ import {
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import { deltasSaldoAlAnularPagos } from "@/lib/ventas/eliminarVentaHelpers";
+import { sincronizarVentaTrasPago } from "@/lib/ventas/vincularPagoVenta";
 import { actualizarSaldoClienteNegocioDetalle, conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import { calcularARSDesdeUSD } from "@/lib/ventas/pagoDualHelpers";
 import type { PagoConOrigen } from "../page";
@@ -121,6 +122,8 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
           alert(textoFalloSaldo(String(pagoData.cliente), movimiento.motivo, movimiento.detalle));
           return;
         }
+        const ventaId = String(pagoData.ventaId || "").trim();
+        if (ventaId) await sincronizarVentaTrasPago(negocioID, ventaId);
       } else {
         await deleteDoc(pagoDocRef);
       }

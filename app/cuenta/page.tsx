@@ -32,6 +32,77 @@ interface CuentaCorriente {
   trabajosPendientes?: Trabajo[];
 }
 
+interface PagoVista {
+  id: string;
+  fecha: string;
+  monto: string;
+  extra: string;
+  forma: string;
+  destino: string;
+  observaciones: string;
+}
+
+function millisDePago(data: { fecha?: unknown; fechaCompleta?: unknown }): number {
+  const fc = data.fechaCompleta as { toDate?: () => Date; seconds?: number } | null | undefined;
+  if (fc && typeof fc.toDate === "function") {
+    const t = fc.toDate().getTime();
+    if (!Number.isNaN(t)) return t;
+  }
+  if (fc && typeof fc.seconds === "number") return fc.seconds * 1000;
+  if (typeof data.fecha === "string") {
+    const [dia, mes, anio] = data.fecha.split("/");
+    const t = new Date(Number(anio), Number(mes) - 1, Number(dia)).getTime();
+    if (!Number.isNaN(t)) return t;
+  }
+  return 0;
+}
+
+function vistaDePago(id: string, data: Record<string, unknown>): PagoVista {
+  const moneda = String(data.moneda || "ARS").toUpperCase();
+  const detalles = (data.detallesPago || {}) as {
+    tipo?: string;
+    montoARSOriginal?: number;
+    montoARSEquivalente?: number;
+    montoUSDEquivalente?: number;
+    cotizacionPago?: number;
+  };
+  const pesos = (n: number) =>
+    `$ ${Number(n || 0).toLocaleString("es-AR", { maximumFractionDigits: 0 })}`;
+  const dolares = (n: number) =>
+    `USD ${Number(n || 0).toLocaleString("es-AR", { maximumFractionDigits: 2 })}`;
+
+  let monto = moneda === "USD" ? dolares(Number(data.montoUSD || 0)) : pesos(Number(data.monto || 0));
+  let extra = "";
+  if (detalles.tipo === "ARS_a_USD") {
+    monto = pesos(Number(detalles.montoARSOriginal || data.monto || 0));
+    const cot = Number(detalles.cotizacionPago || data.cotizacion || 0);
+    extra = `Se aplicó como ${dolares(Number(detalles.montoUSDEquivalente || 0))}${
+      cot > 0 ? ` · cotización ${pesos(cot)}` : ""
+    }`;
+  } else if (detalles.tipo === "USD_a_ARS") {
+    monto = dolares(Number(data.montoUSD || 0));
+    extra = `Se aplicó a la deuda en pesos: ${pesos(Number(detalles.montoARSEquivalente || 0))}`;
+  }
+
+  const cuando = millisDePago(data);
+  const fecha =
+    typeof data.fecha === "string" && data.fecha
+      ? data.fecha
+      : cuando
+        ? new Date(cuando).toLocaleDateString("es-AR")
+        : "Sin fecha";
+
+  return {
+    id,
+    fecha,
+    monto,
+    extra,
+    forma: String(data.forma || "—"),
+    destino: String(data.destino || ""),
+    observaciones: String(data.observaciones || "").trim(),
+  };
+}
+
 export default function CuentaCorrientePage() {
   const [cuentas, setCuentas] = useState<CuentaCorriente[]>([]);
   const [filtroCliente, setFiltroCliente] = useState("");
@@ -43,6 +114,11 @@ export default function CuentaCorrientePage() {
   const [mostrarModalPago, setMostrarModalPago] = useState(false);
   const [clienteSeleccionado, setClienteSeleccionado] = useState<CuentaCorriente | null>(null);
   const [cargandoTrabajos, setCargandoTrabajos] = useState(false);
+  const [pagosAbiertos, setPagosAbiertos] = useState<{
+    cliente: string;
+    items: PagoVista[];
+    cargando: boolean;
+  } | null>(null);
   const [botonRecalculoVisible, setBotonRecalculoVisible] = useState(false);
 
   useEffect(() => {
@@ -163,6 +239,25 @@ export default function CuentaCorrientePage() {
       return [];
     } finally {
       setCargandoTrabajos(false);
+    }
+  };
+
+  const abrirUltimosPagos = async (nombreCliente: string) => {
+    if (!negocioID) return;
+    setPagosAbiertos({ cliente: nombreCliente, items: [], cargando: true });
+    try {
+      const snap = await getDocs(
+        query(collection(db, `negocios/${negocioID}/pagos`), where("cliente", "==", nombreCliente))
+      );
+      const items = snap.docs
+        .map((d) => ({ id: d.id, data: d.data() }))
+        .sort((a, b) => millisDePago(b.data) - millisDePago(a.data))
+        .slice(0, 10)
+        .map(({ id, data }) => vistaDePago(id, data));
+      setPagosAbiertos({ cliente: nombreCliente, items, cargando: false });
+    } catch (error) {
+      console.error("Error cargando pagos:", error);
+      setPagosAbiertos({ cliente: nombreCliente, items: [], cargando: false });
     }
   };
 
@@ -569,9 +664,24 @@ export default function CuentaCorrientePage() {
                                     <span>📋</span>
                                     <span className="hidden sm:inline">Copiar</span>
                                   </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void abrirUltimosPagos(cuenta.cliente)}
+                                    className="bg-white border border-[#8e44ad] text-[#8e44ad] hover:bg-purple-50 px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 shadow-sm flex items-center gap-1"
+                                  >
+                                    <span>🧾</span>
+                                    <span>Ver pagos</span>
+                                  </button>
                                 </>
                               ) : (
-                                <span className="text-[#bdc3c7] text-sm">—</span>
+                                <button
+                                  type="button"
+                                  onClick={() => void abrirUltimosPagos(cuenta.cliente)}
+                                  className="bg-white border border-[#8e44ad] text-[#8e44ad] hover:bg-purple-50 px-3 py-1.5 rounded-lg text-sm font-medium transition-all duration-200 shadow-sm flex items-center gap-1"
+                                >
+                                  <span>🧾</span>
+                                  <span>Ver pagos</span>
+                                </button>
                               )}
                             </div>
                           </td>
@@ -609,6 +719,59 @@ export default function CuentaCorrientePage() {
         </div>
 
         {/* Modal de pago */}
+        {pagosAbiertos && (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4"
+            onClick={() => setPagosAbiertos(null)}
+          >
+            <div
+              className="w-full max-w-lg max-h-[85vh] overflow-hidden rounded-2xl bg-white shadow-2xl border border-[#ecf0f1] flex flex-col"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="bg-gradient-to-r from-[#2c3e50] to-[#8e44ad] text-white px-5 py-4 flex items-start justify-between gap-3">
+                <div>
+                  <h3 className="text-lg font-bold">Últimos pagos</h3>
+                  <p className="text-sm text-purple-100">{pagosAbiertos.cliente}</p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPagosAbiertos(null)}
+                  className="text-white/80 hover:text-white text-xl leading-none px-1"
+                  aria-label="Cerrar"
+                >
+                  ×
+                </button>
+              </div>
+              <div className="overflow-y-auto p-4 space-y-3">
+                {pagosAbiertos.cargando ? (
+                  <p className="text-center text-[#7f8c8d] py-8">Cargando pagos…</p>
+                ) : pagosAbiertos.items.length === 0 ? (
+                  <p className="text-center text-[#7f8c8d] py-8">Este cliente no tiene pagos cargados.</p>
+                ) : (
+                  pagosAbiertos.items.map((pago) => (
+                    <div key={pago.id} className="rounded-xl border border-[#ecf0f1] bg-[#f8f9fa] p-3">
+                      <div className="flex items-start justify-between gap-3">
+                        <span className="text-sm font-medium text-[#2c3e50] bg-white px-2 py-1 rounded-lg border border-[#ecf0f1]">
+                          {pago.fecha}
+                        </span>
+                        <span className="text-base font-bold text-[#27ae60]">{pago.monto}</span>
+                      </div>
+                      {pago.extra && <p className="mt-2 text-xs text-[#8e44ad]">{pago.extra}</p>}
+                      <p className="mt-2 text-sm text-[#2c3e50]">
+                        {pago.forma}
+                        {pago.destino ? ` · ${pago.destino}` : ""}
+                      </p>
+                      {pago.observaciones && (
+                        <p className="mt-1 text-sm text-[#7f8c8d]">{pago.observaciones}</p>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
         <ModalPago
           mostrar={mostrarModalPago}
           clienteSeleccionado={clienteSeleccionado}
