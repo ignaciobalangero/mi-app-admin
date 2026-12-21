@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import SimulacionTarjeta from "./SimulacionTarjeta";
 
 const COLORES_CONOCIDOS = new Set([
   "black",
@@ -290,6 +291,7 @@ export default function FormadorPrecios() {
   const [tituloListo, setTituloListo] = useState(false);
   const [porcentajeStr, setPorcentajeStr] = useState("0");
   const [sumaStr, setSumaStr] = useState("0");
+  const [pestana, setPestana] = useState<"lista" | "simulacion">("lista");
 
   useEffect(() => {
     setTitulo(localStorage.getItem(CLAVE_TITULO) || "");
@@ -373,6 +375,35 @@ export default function FormadorPrecios() {
 
   return (
     <div className="space-y-6">
+      <div className="flex flex-wrap gap-2">
+        <button
+          type="button"
+          onClick={() => setPestana("lista")}
+          className={`px-5 py-2.5 rounded-lg font-semibold ${
+            pestana === "lista"
+              ? "bg-gradient-to-r from-[#f39c12] to-[#d35400] text-white"
+              : "bg-white text-[#2c3e50] border border-[#bdc3c7]"
+          }`}
+        >
+          Lista
+        </button>
+        <button
+          type="button"
+          onClick={() => setPestana("simulacion")}
+          className={`px-5 py-2.5 rounded-lg font-semibold ${
+            pestana === "simulacion"
+              ? "bg-gradient-to-r from-[#8e44ad] to-[#6c3483] text-white"
+              : "bg-white text-[#2c3e50] border border-[#bdc3c7]"
+          }`}
+        >
+          Simulación
+        </button>
+      </div>
+
+      {pestana === "simulacion" ? (
+        <SimulacionTarjeta />
+      ) : (
+        <>
       <div className="bg-white rounded-2xl p-8 shadow-lg border border-[#ecf0f1]">
         <div className="flex items-center gap-4 mb-6">
           <div className="w-12 h-12 bg-[#f39c12] rounded-xl flex items-center justify-center">
@@ -541,6 +572,8 @@ export default function FormadorPrecios() {
           </div>
         )}
       </div>
+        </>
+      )}
     </div>
   );
 }
