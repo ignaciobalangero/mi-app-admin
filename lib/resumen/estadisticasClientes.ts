@@ -22,6 +22,10 @@ export function mesHoy(): string {
   return `${String(hoy.getMonth() + 1).padStart(2, "0")}-${hoy.getFullYear()}`;
 }
 
+export function anioHoy(): string {
+  return String(new Date().getFullYear());
+}
+
 /** "03-2026" → valor de <input type="month">. */
 export function mesAInput(mes: string): string {
   const [mm, yyyy] = mes.split("-");
@@ -134,5 +138,16 @@ export function reparacionDelMes(
 ): { cliente: string; cantidad: number } | null {
   if (!ESTADOS_REPARACION.has(String(data.estado || ""))) return null;
   if (mesAnioFechaAR(String(data.fechaModificacion || "")) !== mes) return null;
+  return { cliente: nombreCliente(data.cliente), cantidad: 1 };
+}
+
+/** Una reparación terminada en ese año, con la misma fecha del mes. */
+export function reparacionDelAnio(
+  data: Record<string, unknown>,
+  anio: string
+): { cliente: string; cantidad: number } | null {
+  if (!ESTADOS_REPARACION.has(String(data.estado || ""))) return null;
+  const mes = mesAnioFechaAR(String(data.fechaModificacion || ""));
+  if (!mes || mes.split("-")[1] !== anio) return null;
   return { cliente: nombreCliente(data.cliente), cantidad: 1 };
 }
