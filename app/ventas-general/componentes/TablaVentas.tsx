@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { db } from "@/lib/firebase";
 import { useRol } from "@/lib/useRol";
 import {
@@ -55,6 +55,9 @@ export default function TablaVentas({ refrescar }: Props) {
   const { rol } = useRol();
   const [ventas, setVentas] = useState<any[]>([]);
   const [filtroCliente, setFiltroCliente] = useState("");
+  const [filtroProducto, setFiltroProducto] = useState("");
+  const [listaCompleta, setListaCompleta] = useState(false);
+  const busquedaProductoActiva = useRef(false);
   const [ventaSeleccionada, setVentaSeleccionada] = useState<any | null>(null);
   const [mostrarModal, setMostrarModal] = useState(false);
   const [ventaAEliminar, setVentaAEliminar] = useState<any | null>(null);
@@ -130,6 +133,7 @@ export default function TablaVentas({ refrescar }: Props) {
       }
 
       const snapshot = await getDocs(queryVentas);
+      if (busquedaProductoActiva.current) return;
       const nuevasVentas = snapshot.docs.map((doc) => ({
         id: doc.id,
         ...doc.data()
@@ -164,7 +168,35 @@ export default function TablaVentas({ refrescar }: Props) {
     }
   };
 
+  const cargarTodasParaBusqueda = async () => {
+    if (!rol?.negocioID) return;
+    busquedaProductoActiva.current = true;
+    setCargando(true);
+    try {
+      const snapshot = await getDocs(
+        query(
+          collection(db, `negocios/${rol.negocioID}/ventasGeneral`),
+          orderBy("timestamp", "desc")
+        )
+      );
+      if (!busquedaProductoActiva.current) return;
+      setVentas(snapshot.docs.map((docVenta) => ({ id: docVenta.id, ...docVenta.data() })));
+      setHayMasPaginas(false);
+      setListaCompleta(true);
+      setPaginaActual(1);
+    } catch (error) {
+      console.error("❌ Error buscando ventas por producto:", error);
+    } finally {
+      setCargando(false);
+    }
+  };
+
   const refrescarVentas = async () => {
+    if (filtroProducto.trim()) {
+      await cargarTodasParaBusqueda();
+      return;
+    }
+    setListaCompleta(false);
     await cargarVentasPaginadas(true, {
       estado: filtroEstado,
       categoria: filtroCategoria,
@@ -179,8 +211,26 @@ export default function TablaVentas({ refrescar }: Props) {
     }
   };
 
+  const productoCoincide = (venta: { productos?: Array<Record<string, unknown>> }, busqueda: string) => {
+    const q = busqueda.trim().toLowerCase();
+    if (!q) return true;
+    const qCompacto = q.replace(/\s/g, "");
+    return (venta.productos || []).some((p) => {
+      const texto = [p.producto, p.descripcion, p.marca, p.modelo, p.color, p.codigo, p.imei, p.categoria]
+        .map((valor) => String(valor || "").toLowerCase())
+        .join(" ");
+      if (texto.includes(q)) return true;
+      const imei = String(p.imei || "").replace(/\s/g, "").toLowerCase();
+      return qCompacto.length >= 4 && imei.includes(qCompacto);
+    });
+  };
+
   const ventasFiltradas = ventas.filter((v) => {
     if (filtroCliente && !v.cliente.toLowerCase().includes(filtroCliente.toLowerCase())) {
+      return false;
+    }
+
+    if (filtroProducto && !productoCoincide(v, filtroProducto)) {
       return false;
     }
     
@@ -484,6 +534,8 @@ export default function TablaVentas({ refrescar }: Props) {
   useEffect(() => {
     if (rol?.negocioID) {
       const timer = setTimeout(() => {
+        if (filtroProducto.trim()) return;
+        setListaCompleta(false);
         cargarVentasPaginadas(true, {
           estado: filtroEstado,
           categoria: filtroCategoria,
@@ -495,6 +547,27 @@ export default function TablaVentas({ refrescar }: Props) {
       return () => clearTimeout(timer);
     }
   }, [filtroEstado, filtroCategoria, filtroMoneda]);
+
+  useEffect(() => {
+    if (!rol?.negocioID) return;
+    if (!filtroProducto.trim()) {
+      busquedaProductoActiva.current = false;
+      if (!listaCompleta) return;
+      setListaCompleta(false);
+      void cargarVentasPaginadas(true, {
+        estado: filtroEstado,
+        categoria: filtroCategoria,
+        moneda: filtroMoneda,
+        cliente: filtroCliente
+      });
+      return;
+    }
+    if (listaCompleta) return;
+    const timer = setTimeout(() => {
+      void cargarTodasParaBusqueda();
+    }, 250);
+    return () => clearTimeout(timer);
+  }, [filtroProducto, rol?.negocioID, listaCompleta]);
 
   return (
     <div className="space-y-6">
@@ -685,8 +758,8 @@ export default function TablaVentas({ refrescar }: Props) {
           </div>
         </div>
 
-        {/* Buscador */}
-        <div className="flex">
+        {/* Buscadores */}
+        <div className="flex flex-col md:flex-row gap-3">
           <div className="flex-1 max-w-md">
             <label className="text-sm font-semibold text-[#2c3e50] block mb-2 flex items-center gap-2">
               <span className="w-4 h-4 bg-[#3498db] rounded-full flex items-center justify-center text-white text-xs">🔍</span>
@@ -700,6 +773,19 @@ export default function TablaVentas({ refrescar }: Props) {
               className="w-full p-3 border-2 border-[#bdc3c7] rounded-lg bg-white focus:ring-2 focus:ring-[#3498db] focus:border-[#3498db] transition-all text-[#2c3e50] placeholder-[#7f8c8d] text-sm"
             />
           </div>
+          <div className="flex-1 max-w-md">
+            <label className="text-sm font-semibold text-[#2c3e50] block mb-2 flex items-center gap-2">
+              <span className="w-4 h-4 bg-[#27ae60] rounded-full flex items-center justify-center text-white text-xs">📦</span>
+              Buscar producto:
+            </label>
+            <input
+              type="text"
+              placeholder="Producto, marca, modelo, código o IMEI..."
+              value={filtroProducto}
+              onChange={(e) => setFiltroProducto(e.target.value)}
+              className="w-full p-3 border-2 border-[#bdc3c7] rounded-lg bg-white focus:ring-2 focus:ring-[#27ae60] focus:border-[#27ae60] transition-all text-[#2c3e50] placeholder-[#7f8c8d] text-sm"
+            />
+          </div>
         </div>
       </div>
 
@@ -707,7 +793,9 @@ export default function TablaVentas({ refrescar }: Props) {
       {cargando && (
         <div className="bg-blue-50 border-2 border-blue-200 rounded-xl p-4 flex items-center gap-3">
           <div className="animate-spin w-5 h-5 border-2 border-blue-600 border-t-transparent rounded-full"></div>
-          <span className="text-blue-700 font-medium">Cargando ventas...</span>
+          <span className="text-blue-700 font-medium">
+            {filtroProducto.trim() ? "Buscando el producto en todas las ventas..." : "Cargando ventas..."}
+          </span>
         </div>
       )}
 
