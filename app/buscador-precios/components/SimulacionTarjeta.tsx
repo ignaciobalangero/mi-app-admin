@@ -9,6 +9,20 @@ type PlanCuotas = {
   porcentaje: string;
 };
 
+type Renglon = {
+  id: number;
+  tipo: "telefono" | "accesorio";
+  nombre: string;
+  precio: string;
+};
+
+const renglonVacio = (id: number, tipo: Renglon["tipo"] = "telefono"): Renglon => ({
+  id,
+  tipo,
+  nombre: "",
+  precio: "",
+});
+
 type ConfigGuardada = {
   cobro: string;
   planes: PlanCuotas[];
@@ -60,12 +74,14 @@ function precioParaRecibir(neto: number, pctTotal: number): number {
 }
 
 export default function SimulacionTarjeta() {
-  const [tipo, setTipo] = useState<"telefono" | "accesorio">("telefono");
-  const [producto, setProducto] = useState("");
-  const [precioStr, setPrecioStr] = useState("");
+  const [renglones, setRenglones] = useState<Renglon[]>([renglonVacio(1)]);
+  const [proximoId, setProximoId] = useState(2);
   const [cobroStr, setCobroStr] = useState(COBRO_INICIAL);
   const [planes, setPlanes] = useState<PlanCuotas[]>(PLANES_INICIALES);
   const [planElegido, setPlanElegido] = useState(12);
+  const [planesEnCopia, setPlanesEnCopia] = useState<number[]>(
+    PLANES_INICIALES.filter((p) => p.cuotas <= 12).map((p) => p.cuotas)
+  );
   const [listo, setListo] = useState(false);
 
   useEffect(() => {
@@ -75,12 +91,12 @@ export default function SimulacionTarjeta() {
         const data = JSON.parse(raw) as ConfigGuardada;
         if (typeof data.cobro === "string") setCobroStr(data.cobro);
         if (Array.isArray(data.planes) && data.planes.length > 0) {
-          setPlanes(
-            data.planes.map((p) => ({
-              cuotas: Number(p.cuotas) || 1,
-              porcentaje: String(p.porcentaje ?? "0"),
-            }))
-          );
+          const cargados = data.planes.map((p) => ({
+            cuotas: Number(p.cuotas) || 1,
+            porcentaje: String(p.porcentaje ?? "0"),
+          }));
+          setPlanes(cargados);
+          setPlanesEnCopia(cargados.filter((p) => p.cuotas <= 12).map((p) => p.cuotas));
         }
       }
     } catch {
@@ -95,8 +111,21 @@ export default function SimulacionTarjeta() {
     localStorage.setItem(CLAVE, JSON.stringify(data));
   }, [cobroStr, planes, listo]);
 
-  const neto = parsePesos(precioStr);
+  const neto = renglones.reduce((suma, renglon) => suma + parsePesos(renglon.precio), 0);
   const pctCobro = parsePct(cobroStr);
+
+  const cambiarRenglon = (id: number, cambio: Partial<Renglon>) => {
+    setRenglones((prev) => prev.map((r) => (r.id === id ? { ...r, ...cambio } : r)));
+  };
+
+  const agregarRenglon = () => {
+    setRenglones((prev) => [...prev, renglonVacio(proximoId, "accesorio")]);
+    setProximoId((id) => id + 1);
+  };
+
+  const sacarRenglon = (id: number) => {
+    setRenglones((prev) => (prev.length <= 1 ? prev : prev.filter((r) => r.id !== id)));
+  };
 
   const filas = useMemo(() => {
     return planes.map((plan) => {
@@ -123,26 +152,46 @@ export default function SimulacionTarjeta() {
 
   const elegida = filas.find((f) => f.cuotas === planElegido) || filas[0];
 
+  const elegirPlan = (cuotas: number) => {
+    setPlanElegido(cuotas);
+    setPlanesEnCopia(planes.filter((p) => p.cuotas <= cuotas).map((p) => p.cuotas));
+  };
+
+  const alternarEnCopia = (cuotas: number) => {
+    setPlanesEnCopia((prev) =>
+      prev.includes(cuotas) ? prev.filter((c) => c !== cuotas) : [...prev, cuotas]
+    );
+  };
+
   const presupuesto = useMemo(() => {
-    if (!elegida?.valido) return "";
-    const nombre = producto.trim() || (tipo === "telefono" ? "Teléfono" : "Accesorio");
-    const lineas = [
-      `——— *Presupuesto* ———`,
-      ``,
-      `*${nombre}*`,
-      `Precio de contado: *${pesos(neto)}*`,
-      ``,
-      `Con tarjeta:`,
-      ...filas
-        .filter((f) => f.valido)
-        .map((f) =>
+    if (neto <= 0) return "";
+    const incluidas = filas
+      .filter((f) => f.valido && planesEnCopia.includes(f.cuotas))
+      .sort((a, b) => b.cuotas - a.cuotas);
+    const items = renglones.filter((r) => r.nombre.trim() || parsePesos(r.precio) > 0);
+    const lineas = [`——— *Presupuesto* ———`, ``];
+    if (items.length === 0) {
+      lineas.push(`*Teléfono*`);
+    } else {
+      for (const item of items) {
+        const nombre = item.nombre.trim() || (item.tipo === "telefono" ? "Teléfono" : "Accesorio");
+        const precio = parsePesos(item.precio);
+        lineas.push(precio > 0 ? `• *${nombre}* — ${pesos(precio)}` : `• *${nombre}*`);
+      }
+    }
+    lineas.push(`Precio de contado: *${pesos(neto)}*`);
+    if (incluidas.length > 0) {
+      lineas.push(``, `Con tarjeta:`);
+      for (const f of incluidas) {
+        lineas.push(
           f.cuotas === 1
             ? `• 1 pago: *${pesos(f.precioTarjeta)}*`
             : `• ${f.cuotas} cuotas de *${pesos(f.valorCuota)}* (total ${pesos(f.precioTarjeta)})`
-        ),
-    ];
+        );
+      }
+    }
     return lineas.join("\n");
-  }, [elegida, filas, neto, producto, tipo]);
+  }, [filas, neto, planesEnCopia, renglones]);
 
   const cambiarPlan = (cuotas: number, porcentaje: string) => {
     setPlanes((prev) => prev.map((p) => (p.cuotas === cuotas ? { ...p, porcentaje } : p)));
@@ -173,51 +222,69 @@ export default function SimulacionTarjeta() {
           </div>
         </div>
 
-        <div className="flex flex-wrap gap-2 mb-4">
-          <button
-            type="button"
-            onClick={() => setTipo("telefono")}
-            className={`px-4 py-2 rounded-lg font-semibold ${
-              tipo === "telefono" ? "bg-[#8e44ad] text-white" : "bg-gray-200 text-gray-700"
-            }`}
-          >
-            Teléfono
-          </button>
-          <button
-            type="button"
-            onClick={() => setTipo("accesorio")}
-            className={`px-4 py-2 rounded-lg font-semibold ${
-              tipo === "accesorio" ? "bg-[#8e44ad] text-white" : "bg-gray-200 text-gray-700"
-            }`}
-          >
-            Accesorio
-          </button>
+        <div className="space-y-3 mb-4">
+          {renglones.map((renglon, indice) => (
+            <div key={renglon.id} className="grid grid-cols-1 md:grid-cols-[140px_1fr_180px_auto] gap-3 items-end">
+              <label className="block">
+                <span className="block text-sm font-semibold text-[#2c3e50] mb-2">Tipo</span>
+                <select
+                  value={renglon.tipo}
+                  onChange={(e) =>
+                    cambiarRenglon(renglon.id, { tipo: e.target.value as Renglon["tipo"] })
+                  }
+                  className="w-full px-3 py-3 border-2 border-[#bdc3c7] rounded-lg bg-white text-[#2c3e50] font-medium"
+                >
+                  <option value="telefono">Teléfono</option>
+                  <option value="accesorio">Accesorio</option>
+                </select>
+              </label>
+              <label className="block">
+                <span className="block text-sm font-semibold text-[#2c3e50] mb-2">
+                  {indice === 0 ? "Producto" : `Renglón ${indice + 1}`}
+                </span>
+                <input
+                  type="text"
+                  value={renglon.nombre}
+                  onChange={(e) => cambiarRenglon(renglon.id, { nombre: e.target.value })}
+                  placeholder={renglon.tipo === "telefono" ? "Ej: iPhone 16 128 GB" : "Ej: Cargador"}
+                  className="w-full px-4 py-3 border-2 border-[#bdc3c7] rounded-lg bg-white text-[#2c3e50] font-medium"
+                />
+              </label>
+              <label className="block">
+                <span className="block text-sm font-semibold text-[#2c3e50] mb-2">Precio de contado</span>
+                <input
+                  inputMode="decimal"
+                  type="text"
+                  value={renglon.precio}
+                  onChange={(e) => cambiarRenglon(renglon.id, { precio: e.target.value })}
+                  placeholder="Ej: 1200000"
+                  className="w-full px-4 py-3 border-2 border-[#bdc3c7] rounded-lg bg-white text-[#2c3e50] font-medium"
+                />
+              </label>
+              {renglones.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => sacarRenglon(renglon.id)}
+                  className="px-3 py-3 rounded-lg bg-gray-200 text-gray-700 font-semibold"
+                >
+                  Sacar
+                </button>
+              )}
+            </div>
+          ))}
         </div>
 
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 mb-6">
-          <label className="block">
-            <span className="block text-sm font-semibold text-[#2c3e50] mb-2">
-              {tipo === "telefono" ? "Teléfono" : "Accesorio"}
-            </span>
-            <input
-              type="text"
-              value={producto}
-              onChange={(e) => setProducto(e.target.value)}
-              placeholder={tipo === "telefono" ? "Ej: iPhone 16 128 GB" : "Ej: Funda iPhone 16"}
-              className="w-full px-4 py-3 border-2 border-[#bdc3c7] rounded-lg bg-white text-[#2c3e50] font-medium"
-            />
-          </label>
-          <label className="block">
-            <span className="block text-sm font-semibold text-[#2c3e50] mb-2">Precio de contado</span>
-            <input
-              inputMode="decimal"
-              type="text"
-              value={precioStr}
-              onChange={(e) => setPrecioStr(e.target.value)}
-              placeholder="Ej: 1200000"
-              className="w-full px-4 py-3 border-2 border-[#bdc3c7] rounded-lg bg-white text-[#2c3e50] font-medium"
-            />
-          </label>
+        <div className="flex flex-wrap items-center justify-between gap-3 mb-6">
+          <button
+            type="button"
+            onClick={agregarRenglon}
+            className="px-4 py-2 rounded-lg bg-[#8e44ad] text-white font-semibold"
+          >
+            Agregar renglón
+          </button>
+          <p className="text-sm font-semibold text-[#2c3e50]">
+            Total de contado: {neto > 0 ? pesos(neto) : "—"}
+          </p>
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
@@ -254,7 +321,7 @@ export default function SimulacionTarjeta() {
                     type="radio"
                     name="plan-cuotas"
                     checked={planElegido === plan.cuotas}
-                    onChange={() => setPlanElegido(plan.cuotas)}
+                    onChange={() => elegirPlan(plan.cuotas)}
                   />
                   <span className="w-24 text-sm font-semibold text-[#2c3e50]">
                     {plan.cuotas === 1 ? "1 pago" : `${plan.cuotas} cuotas`}
@@ -313,7 +380,9 @@ export default function SimulacionTarjeta() {
         <div className="flex items-center justify-between gap-3 mb-4 flex-wrap">
           <div>
             <h3 className="text-xl font-bold text-[#2c3e50]">Presupuesto</h3>
-            <p className="text-[#7f8c8d] text-sm">Listo para copiar y mandar.</p>
+            <p className="text-[#7f8c8d] text-sm">
+              Al elegir un plan, el mensaje muestra ese plan y los de menos cuotas. El contado va siempre.
+            </p>
           </div>
           <button
             type="button"
@@ -327,6 +396,33 @@ export default function SimulacionTarjeta() {
           >
             Copiar presupuesto
           </button>
+        </div>
+
+        <div className="mb-4 rounded-xl border border-[#ecf0f1] bg-[#f8f9fa] p-4">
+          <p className="text-sm font-semibold text-[#2c3e50] mb-2">Qué muestra el mensaje</p>
+          <div className="flex flex-wrap gap-2">
+            <label className="inline-flex items-center gap-2 rounded-lg border border-[#8e44ad] bg-purple-50 px-3 py-2 text-sm font-semibold text-[#2c3e50]">
+              <input type="checkbox" checked disabled />
+              Contado
+            </label>
+            {planes.map((plan) => (
+              <label
+                key={plan.cuotas}
+                className={`inline-flex items-center gap-2 rounded-lg border px-3 py-2 text-sm ${
+                  planesEnCopia.includes(plan.cuotas)
+                    ? "border-[#8e44ad] bg-white text-[#2c3e50]"
+                    : "border-[#ecf0f1] bg-white text-[#7f8c8d]"
+                }`}
+              >
+                <input
+                  type="checkbox"
+                  checked={planesEnCopia.includes(plan.cuotas)}
+                  onChange={() => alternarEnCopia(plan.cuotas)}
+                />
+                {plan.cuotas === 1 ? "1 pago" : `${plan.cuotas} cuotas`}
+              </label>
+            ))}
+          </div>
         </div>
 
         {filas.some((f) => f.valido) && (
