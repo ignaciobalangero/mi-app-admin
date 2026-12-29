@@ -1,6 +1,7 @@
 import {
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -16,7 +17,7 @@ import {
   type Transaction,
 } from "firebase/firestore";
 import { db } from "@/lib/firebase";
-import { creditoCuentaDePago } from "@/lib/ventas/pagoDualHelpers";
+import { creditoCuentaDePago, impactoPagoEditado } from "@/lib/ventas/pagoDualHelpers";
 import {
   normalizeMonedaCuenta,
   totalesVentasPorMoneda,
@@ -618,4 +619,180 @@ export async function eliminarPagosAsociadosAVenta(
 ): Promise<void> {
   const pagos = await listarPagosDeVenta(negocioID, nroVenta, nombreCliente, ventaId);
   await Promise.all(pagos.map((p) => deleteDoc(p.ref)));
+}
+
+/**
+ * Edita un pago y mueve la cuenta en la misma operación:
+ * deshace el impacto viejo, aplica el nuevo y recién ahí guarda el documento.
+ * Si falta la ficha, no escribe nada.
+ */
+export async function guardarEdicionPagoConSaldo(opts: {
+  negocioID: string;
+  pagoId: string;
+  cliente: string;
+  moneda: "ARS" | "USD";
+  montoARS: number;
+  montoUSD: number;
+  forma: string;
+  destino: string;
+  cotizacion: number;
+  fecha?: string;
+  fechaCompleta?: Date;
+}): Promise<ResultadoActualizarSaldo & { ventaId?: string }> {
+  const negocioID = String(opts.negocioID || "").trim();
+  const pagoId = String(opts.pagoId || "").trim();
+  const clienteNuevo = limpiarNombreClienteExacto(opts.cliente);
+  if (!negocioID || !pagoId || !clienteNuevo) return { ok: false, motivo: "sin_datos" };
+
+  const pagoRef = doc(db, `negocios/${negocioID}/pagos/${pagoId}`);
+  const pagoSnap = await getDoc(pagoRef);
+  if (!pagoSnap.exists()) return { ok: false, motivo: "error", detalle: "El pago ya no existe." };
+
+  const original = pagoSnap.data() || {};
+  const clienteAnterior = limpiarNombreClienteExacto(String(original.cliente ?? ""));
+  const impactoNuevo = impactoPagoEditado({
+    moneda: opts.moneda,
+    montoARS: opts.montoARS,
+    montoUSD: opts.montoUSD,
+    cotizacion: opts.cotizacion,
+    detallesOriginales: original.detallesPago ?? null,
+  });
+  if (impactoNuevo.error) {
+    return { ok: false, motivo: "error", detalle: impactoNuevo.error };
+  }
+
+  const creditoViejo = creditoCuentaDePago({
+    monto: original.monto,
+    montoUSD: original.montoUSD,
+    detallesPago: original.detallesPago ?? null,
+  });
+  const revertirARS = creditoViejo.ars;
+  const revertirUSD = creditoViejo.usd;
+  const aplicarARS = -impactoNuevo.creditoARS;
+  const aplicarUSD = -impactoNuevo.creditoUSD;
+
+  const mismoCliente = Boolean(
+    clienteAnterior && nombresClienteEquivalentes(clienteAnterior, clienteNuevo)
+  );
+  const fichaAnterior =
+    revertirARS !== 0 || revertirUSD !== 0
+      ? await encontrarClienteParaSaldo(
+          negocioID,
+          clienteAnterior,
+          String(original.clienteId ?? "").trim() || undefined
+        )
+      : null;
+  if ((revertirARS !== 0 || revertirUSD !== 0) && !fichaAnterior) {
+    return { ok: false, motivo: "no_encontrado", detalle: clienteAnterior };
+  }
+
+  const fichaNueva =
+    aplicarARS !== 0 || aplicarUSD !== 0
+      ? mismoCliente && fichaAnterior
+        ? fichaAnterior
+        : await encontrarClienteParaSaldo(negocioID, clienteNuevo)
+      : null;
+  if ((aplicarARS !== 0 || aplicarUSD !== 0) && !fichaNueva) {
+    return { ok: false, motivo: "no_encontrado", detalle: clienteNuevo };
+  }
+
+  const datosPago: DocumentData = {
+    cliente: clienteNuevo,
+    moneda: opts.moneda,
+    forma: opts.forma,
+    destino: opts.destino,
+    cotizacion: Number(opts.cotizacion) || 0,
+    monto: opts.moneda === "USD" ? null : Number(opts.montoARS) || 0,
+    montoUSD: opts.moneda === "USD" ? Number(opts.montoUSD) || 0 : null,
+  };
+  if (opts.fecha) datosPago.fecha = opts.fecha;
+  if (opts.fechaCompleta) datosPago.fechaCompleta = opts.fechaCompleta;
+  if (impactoNuevo.detallesPago === "borrar") {
+    datosPago.detallesPago = deleteField();
+  } else if (impactoNuevo.detallesPago !== "conservar") {
+    datosPago.detallesPago = impactoNuevo.detallesPago;
+  }
+
+  try {
+    await runTransaction(db, async (tx) => {
+      const pagoTx = await tx.get(pagoRef);
+      if (!pagoTx.exists()) throw new Error("El pago ya no existe.");
+
+      const fresco = pagoTx.data() || {};
+      const creditoFresco = creditoCuentaDePago({
+        monto: fresco.monto,
+        montoUSD: fresco.montoUSD,
+        detallesPago: fresco.detallesPago ?? null,
+      });
+      const impactoFresco = impactoPagoEditado({
+        moneda: opts.moneda,
+        montoARS: opts.montoARS,
+        montoUSD: opts.montoUSD,
+        cotizacion: opts.cotizacion,
+        detallesOriginales: fresco.detallesPago ?? null,
+      });
+      if (impactoFresco.error) throw new Error(impactoFresco.error);
+
+      const clienteFresco = limpiarNombreClienteExacto(String(fresco.cliente ?? ""));
+      const mismoFresco = Boolean(
+        clienteFresco && nombresClienteEquivalentes(clienteFresco, clienteNuevo)
+      );
+      if (
+        clienteFresco !== clienteAnterior ||
+        creditoFresco.ars !== revertirARS ||
+        creditoFresco.usd !== revertirUSD ||
+        impactoFresco.creditoARS !== impactoNuevo.creditoARS ||
+        impactoFresco.creditoUSD !== impactoNuevo.creditoUSD ||
+        mismoFresco !== mismoCliente
+      ) {
+        throw new Error("El pago cambió mientras lo editabas. Abrilo de nuevo.");
+      }
+
+      const snapAnterior = fichaAnterior ? await tx.get(fichaAnterior.ref) : null;
+      const snapNuevo =
+        fichaNueva && (!fichaAnterior || fichaNueva.ref.path !== fichaAnterior.ref.path)
+          ? await tx.get(fichaNueva.ref)
+          : snapAnterior;
+
+      if (mismoCliente && fichaNueva) {
+        const deltaARS = revertirARS + aplicarARS;
+        const deltaUSD = revertirUSD + aplicarUSD;
+        if (deltaARS !== 0 || deltaUSD !== 0) {
+          if (!snapNuevo?.exists()) throw new Error("Cliente no encontrado");
+          tx.update(fichaNueva.ref, {
+            saldoARS: increment(deltaARS),
+            saldoUSD: increment(deltaUSD),
+            ultimaActualizacion: serverTimestamp(),
+          });
+        }
+      } else {
+        if (fichaAnterior && (revertirARS !== 0 || revertirUSD !== 0)) {
+          if (!snapAnterior?.exists()) throw new Error("Cliente no encontrado");
+          tx.update(fichaAnterior.ref, {
+            saldoARS: increment(revertirARS),
+            saldoUSD: increment(revertirUSD),
+            ultimaActualizacion: serverTimestamp(),
+          });
+        }
+        if (fichaNueva && (aplicarARS !== 0 || aplicarUSD !== 0)) {
+          if (!snapNuevo?.exists()) throw new Error("Cliente no encontrado");
+          tx.update(fichaNueva.ref, {
+            saldoARS: increment(aplicarARS),
+            saldoUSD: increment(aplicarUSD),
+            ultimaActualizacion: serverTimestamp(),
+          });
+        }
+      }
+
+      tx.update(pagoRef, datosPago);
+    });
+    return { ok: true, ventaId: String(original.ventaId || "").trim() || undefined };
+  } catch (error) {
+    const detalle = error instanceof Error ? error.message : String(error);
+    console.error(`Error editando pago ${pagoId}:`, error);
+    if (detalle === "Cliente no encontrado") {
+      return { ok: false, motivo: "no_encontrado", detalle: clienteNuevo || clienteAnterior };
+    }
+    return { ok: false, motivo: "error", detalle };
+  }
 }

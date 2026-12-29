@@ -6,8 +6,6 @@ import {
   getDocs,
   deleteDoc,
   doc,
-  updateDoc,
-  Timestamp,
   query,
   where,
   getDoc,
@@ -15,8 +13,7 @@ import {
 import { db } from "@/lib/firebase";
 import { deltasSaldoAlAnularPagos } from "@/lib/ventas/eliminarVentaHelpers";
 import { sincronizarVentaTrasPago } from "@/lib/ventas/vincularPagoVenta";
-import { actualizarSaldoClienteNegocioDetalle, conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
-import { calcularARSDesdeUSD } from "@/lib/ventas/pagoDualHelpers";
+import { conSaldoCliente, guardarEdicionPagoConSaldo, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import type { PagoConOrigen } from "../page";
 
 interface TablaPagosProps {
@@ -34,17 +31,7 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
   const [pagoAEliminar, setPagoAEliminar] = useState<{ id: string; origen: "pagos" | "pagos" } | null>(null);
   const [pagoEditando, setPagoEditando] = useState<PagoConOrigen | null>(null);
   const [form, setForm] = useState<any>({});
-
-  // ⭐ Función para actualizar saldo del cliente
-  const actualizarSaldoCliente = async (nombreCliente: string, sumarARS: number, sumarUSD: number) => {
-    if (!negocioID) throw new Error("Sin negocio");
-    const r = await actualizarSaldoClienteNegocioDetalle(negocioID, nombreCliente, sumarARS, sumarUSD);
-    if (!r.ok) {
-      const texto = textoFalloSaldo(nombreCliente, r.motivo, r.detalle);
-      alert(texto);
-      throw new Error(texto);
-    }
-  };
+  const [guardandoEdicion, setGuardandoEdicion] = useState(false);
 
   // Función para convertir fecha string a Date object
   const convertirFechaADate = (fecha: string): Date => {
@@ -180,25 +167,41 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
   };
 
   const convertirFecha = (fecha: string): string => {
-    const [dia, mes, anio] = fecha.split("/");
+    const [dia, mes, anioRaw] = fecha.split("/");
+    if (!dia || !mes || !anioRaw) return "";
+    const anio = anioRaw.length === 2 ? `20${anioRaw}` : anioRaw;
     return `${anio}-${mes.padStart(2, "0")}-${dia.padStart(2, "0")}`;
+  };
+
+  const montoCargado = (pago: PagoConOrigen, moneda: "ARS" | "USD") => {
+    if (moneda === "USD") {
+      const usd = Number(pago.montoUSD);
+      if (Number.isFinite(usd) && usd > 0) return usd;
+      const ars = Number(pago.monto);
+      return Number.isFinite(ars) && ars > 0 ? ars : 0;
+    }
+    const ars = Number(pago.monto);
+    if (Number.isFinite(ars) && ars > 0) return ars;
+    return 0;
   };
   
   const abrirEdicion = (pago: PagoConOrigen) => {
     setPagoEditando(pago);
-  
+
     const fechaFormateada = typeof pago.fecha === "string"
       ? convertirFecha(pago.fecha)
       : "";
-  
+    const moneda = String(pago.moneda || "ARS").toUpperCase() === "USD" ? "USD" : "ARS";
+    const monto = montoCargado(pago, moneda);
+
     setForm({
       cliente: pago.cliente || "",
-      moneda: pago.moneda || "ARS",
+      moneda,
       forma: pago.forma || "",
-      monto: pago.monto ?? 0,
-      montoUSD: pago.montoUSD ?? 0,
+      monto: moneda === "ARS" ? monto : 0,
+      montoUSD: moneda === "USD" ? monto : 0,
       destino: pago.destino || "",
-      cotizacion: pago.cotizacion ?? 0,
+      cotizacion: pago.cotizacion ?? pago.detallesPago?.cotizacionPago ?? 0,
       fecha: fechaFormateada,
     });
   };  
@@ -207,106 +210,66 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
     const [anio, mes, dia] = fecha.split("-");
     return `${dia}/${mes}/${anio}`;
   };
+
+  const fechaCompletaDesdeInput = (fecha: string): Date | undefined => {
+    const [anio, mes, dia] = fecha.split("-").map(Number);
+    if (!anio || !mes || !dia) return undefined;
+    return new Date(anio, mes - 1, dia, 12, 0, 0);
+  };
   
   const guardarEdicion = async () => {
-    if (!pagoEditando) return;
+    if (!pagoEditando || guardandoEdicion) return;
 
+    const moneda = form.moneda === "USD" ? "USD" : "ARS";
+    const montoARS = Number(form.monto);
+    const montoUSD = Number(form.montoUSD);
+    const montoNuevo = moneda === "USD" ? montoUSD : montoARS;
+    if (!String(form.cliente || "").trim()) {
+      alert("Falta el cliente.");
+      return;
+    }
+    if (!Number.isFinite(montoNuevo) || montoNuevo <= 0) {
+      alert("El monto tiene que ser mayor a 0.");
+      return;
+    }
+
+    setGuardandoEdicion(true);
     try {
-      // 1. ⭐ OBTENER DATOS ORIGINALES DEL PAGO ANTES DE EDITAR
-      const pagoRef = doc(db, `negocios/${negocioID}/${pagoEditando.origen}`, pagoEditando.id);
-      const pagoSnap = await getDoc(pagoRef);
-      
-      if (!pagoSnap.exists()) {
-        console.error("❌ Pago no encontrado");
+      const fechaGuardar = form.fecha ? formatearFechaParaGuardar(form.fecha) : undefined;
+      const resultado = await guardarEdicionPagoConSaldo({
+        negocioID,
+        pagoId: pagoEditando.id,
+        cliente: String(form.cliente),
+        moneda,
+        montoARS: Number.isFinite(montoARS) ? montoARS : 0,
+        montoUSD: Number.isFinite(montoUSD) ? montoUSD : 0,
+        forma: String(form.forma || ""),
+        destino: String(form.destino || ""),
+        cotizacion: Number(form.cotizacion || 0),
+        fecha: fechaGuardar,
+        fechaCompleta: form.fecha ? fechaCompletaDesdeInput(form.fecha) : undefined,
+      });
+      if (!resultado.ok) {
+        alert(
+          textoFalloSaldo(
+            String(resultado.motivo === "no_encontrado" ? resultado.detalle || form.cliente : form.cliente),
+            resultado.motivo,
+            resultado.detalle
+          )
+        );
+        setMensaje("❌ No se editó el pago");
         return;
       }
-      
-      const datosOriginales = pagoSnap.data();
-      console.log("📋 Datos originales:", datosOriginales);
+      if (resultado.ventaId) await sincronizarVentaTrasPago(negocioID, resultado.ventaId);
 
-      // 2. PREPARAR DATOS ACTUALIZADOS
-      const datosActualizados: any = {
-        cliente: form.cliente,
-        moneda: form.moneda,
-        forma: form.forma,
-        destino: form.destino,
-        cotizacion: Number(form.cotizacion || 0),
-      };
-
-      const cotizacionNueva = Number(form.cotizacion || 0);
-      const eraUsdAPesos =
-        datosOriginales.detallesPago?.tipo === "USD_a_ARS" && form.moneda === "USD";
-      const arsEquivalente = eraUsdAPesos
-        ? calcularARSDesdeUSD(
-            Number(form.montoUSD),
-            cotizacionNueva || Number(datosOriginales.detallesPago?.cotizacionPago) || 0
-          )
-        : 0;
-
-      if (form.moneda === "USD") {
-        datosActualizados.montoUSD = Number(form.montoUSD);
-        datosActualizados.monto = null;
-        if (eraUsdAPesos && arsEquivalente > 0) {
-          datosActualizados.detallesPago = {
-            tipo: "USD_a_ARS",
-            montoARSEquivalente: arsEquivalente,
-            montoUSDOriginal: Number(form.montoUSD),
-            cotizacionPago: cotizacionNueva || Number(datosOriginales.detallesPago?.cotizacionPago) || 0,
-          };
-        }
-      } else {
-        datosActualizados.monto = Number(form.monto);
-        datosActualizados.montoUSD = 0;
-      }
-
-      if (form.fecha) {
-        datosActualizados.fecha = formatearFechaParaGuardar(form.fecha);
-      }
-
-      // 3. ⭐ AJUSTAR SALDOS SEGÚN LOS CAMBIOS
-
-      // PASO 3.1: Devolver el pago original (ARS→USD usa equivalente USD)
-      const clienteOriginal = datosOriginales.cliente;
-      if (clienteOriginal) {
-        const orig = deltasSaldoAlAnularPagos([
-          {
-            monto: Number(datosOriginales.monto ?? 0) || 0,
-            montoUSD: Number(datosOriginales.montoUSD ?? 0) || 0,
-            moneda: String(datosOriginales.moneda || ""),
-            tipoPago: String(datosOriginales.tipoPago || ""),
-            excluirDeCaja: Boolean(datosOriginales.excluirDeCaja),
-            detallesPago: datosOriginales.detallesPago ?? null,
-          },
-        ]);
-        if (orig.ars !== 0 || orig.usd !== 0) {
-          await actualizarSaldoCliente(clienteOriginal, orig.ars, orig.usd);
-          console.log(`✅ Devuelto pago original a ${clienteOriginal}:`, orig);
-        }
-      }
-
-      // PASO 3.2: Restar el nuevo pago al cliente nuevo (puede ser el mismo)
-      const clienteNuevo = form.cliente;
-      const montoNuevoARS = form.moneda === "ARS" ? Number(form.monto) : 0;
-      const montoNuevoUSD = form.moneda === "USD" ? Number(form.montoUSD) : 0;
-
-      if (clienteNuevo) {
-        await actualizarSaldoCliente(
-          clienteNuevo,
-          eraUsdAPesos && arsEquivalente > 0 ? -arsEquivalente : -montoNuevoARS,
-          eraUsdAPesos && arsEquivalente > 0 ? 0 : -montoNuevoUSD
-        );
-        console.log(`✅ Restado nuevo pago a ${clienteNuevo}: ARS ${montoNuevoARS} | USD ${montoNuevoUSD}`);
-      }
-
-      // 4. GUARDAR CAMBIOS EN FIREBASE
-      await updateDoc(pagoRef, datosActualizados);
-      
       setMensaje("✅ Pago editado y saldos actualizados");
       setPagoEditando(null);
       obtenerPagos();
     } catch (err) {
       console.error("❌ Error editando pago:", err);
       setMensaje("❌ Error al editar pago");
+    } finally {
+      setGuardandoEdicion(false);
     }
   };
 
@@ -393,7 +356,18 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
                 <label className="block text-sm font-semibold text-[#2c3e50] mb-2">💱 Moneda</label>
                 <select
                   value={form.moneda}
-                  onChange={e => setForm(f => ({ ...f, moneda: e.target.value }))}
+                  onChange={e => {
+                    const moneda = e.target.value === "USD" ? "USD" : "ARS";
+                    setForm(f => {
+                      const actual = f.moneda === "USD" ? Number(f.montoUSD) || 0 : Number(f.monto) || 0;
+                      return {
+                        ...f,
+                        moneda,
+                        monto: moneda === "ARS" ? actual : f.monto,
+                        montoUSD: moneda === "USD" ? actual : f.montoUSD,
+                      };
+                    });
+                  }}
                   className="w-full px-4 py-3 border-2 border-[#bdc3c7] rounded-lg bg-white focus:ring-2 focus:ring-[#3498db] focus:border-[#3498db] transition-all text-[#2c3e50]"
                 >
                   <option value="ARS">🇦🇷 Pesos Argentinos</option>
@@ -449,6 +423,17 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
                 />
               </div>
 
+              {pagoEditando?.detallesPago?.tipo === "ARS_a_USD" && (
+                <p className="text-sm text-[#7f8c8d] bg-white border border-[#ecf0f1] rounded-lg px-3 py-2">
+                  Este pago se aplicó a la deuda en dólares. Si cambiás el monto o la cotización, se recalcula el equivalente en USD.
+                </p>
+              )}
+              {pagoEditando?.detallesPago?.tipo === "USD_a_ARS" && (
+                <p className="text-sm text-[#7f8c8d] bg-white border border-[#ecf0f1] rounded-lg px-3 py-2">
+                  Este pago se aplicó a la deuda en pesos. Si cambiás el monto o la cotización, se recalcula el equivalente en pesos.
+                </p>
+              )}
+
               {/* Cotización */}
               <div>
                 <label className="block text-sm font-semibold text-[#2c3e50] mb-2">📈 Cotización</label>
@@ -471,9 +456,10 @@ export default function TablaPagos({ negocioID, pagos, setPagos }: TablaPagosPro
                 </button>
                 <button
                   onClick={guardarEdicion}
-                  className="px-6 py-3 bg-gradient-to-r from-[#3498db] to-[#2980b9] hover:from-[#2980b9] hover:to-[#21618c] text-white rounded-lg font-medium transition-all duration-200 transform hover:scale-105 shadow-md"
+                  disabled={guardandoEdicion}
+                  className="px-6 py-3 bg-gradient-to-r from-[#3498db] to-[#2980b9] hover:from-[#2980b9] hover:to-[#21618c] text-white rounded-lg font-medium transition-all duration-200 transform hover:scale-105 shadow-md disabled:opacity-60 disabled:cursor-not-allowed disabled:transform-none"
                 >
-                  💾 Guardar
+                  {guardandoEdicion ? "Guardando…" : "💾 Guardar"}
                 </button>
               </div>
             </div>

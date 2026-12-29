@@ -233,12 +233,118 @@ export function creditoCuentaDePago(pago: {
   } | null;
 }): { ars: number; usd: number } {
   const det = pago.detallesPago;
+  if (det?.tipo === "ARS_a_USD") {
+    return { ars: 0, usd: Math.max(0, Number(det.montoUSDEquivalente) || 0) };
+  }
   if (det?.tipo === "USD_a_ARS") {
     return { ars: Math.max(0, Number(det.montoARSEquivalente) || 0), usd: 0 };
   }
   return {
     ars: Math.max(0, Number(pago.monto) || 0),
     usd: Math.max(0, Number(pago.montoUSD) || 0),
+  };
+}
+
+export type DetallesPagoEdicion = {
+  tipo?: string;
+  montoUSDEquivalente?: number;
+  montoARSEquivalente?: number;
+  montoARSOriginal?: number;
+  montoUSDOriginal?: number;
+  cotizacionPago?: number;
+};
+
+/**
+ * Cómo queda un pago después de editarlo.
+ * Si venía aplicado a la otra moneda y sigue en la misma moneda, se recalcula la conversión.
+ * Si cambia de moneda, pasa a impactar solo la moneda nueva.
+ */
+export function impactoPagoEditado(opts: {
+  moneda: string;
+  montoARS: number;
+  montoUSD: number;
+  cotizacion: number;
+  detallesOriginales?: DetallesPagoEdicion | null;
+}): {
+  creditoARS: number;
+  creditoUSD: number;
+  detallesPago: DetallesPagoEdicion | "conservar" | "borrar";
+  error?: string;
+} {
+  const moneda = String(opts.moneda || "ARS").trim().toUpperCase() === "USD" ? "USD" : "ARS";
+  const tipo = String(opts.detallesOriginales?.tipo || "");
+  const cotizacion = Number(opts.cotizacion) || 0;
+  const montoARS = Math.max(0, Number(opts.montoARS) || 0);
+  const montoUSD = Math.max(0, Number(opts.montoUSD) || 0);
+
+  if (tipo === "ARS_a_USD" && moneda === "ARS") {
+    if (montoARS <= 0) {
+      return { creditoARS: 0, creditoUSD: 0, detallesPago: "conservar", error: "El monto tiene que ser mayor a 0." };
+    }
+    if (cotizacion <= 0) {
+      return {
+        creditoARS: 0,
+        creditoUSD: 0,
+        detallesPago: "conservar",
+        error: "Cargá la cotización para aplicar este pago a la deuda en dólares.",
+      };
+    }
+    const usd = calcularUsdDesdeARS(montoARS, cotizacion);
+    return {
+      creditoARS: 0,
+      creditoUSD: usd,
+      detallesPago: {
+        tipo: "ARS_a_USD",
+        montoUSDEquivalente: usd,
+        montoARSOriginal: montoARS,
+        cotizacionPago: cotizacion,
+      },
+    };
+  }
+
+  if (tipo === "USD_a_ARS" && moneda === "USD") {
+    if (montoUSD <= 0) {
+      return { creditoARS: 0, creditoUSD: 0, detallesPago: "conservar", error: "El monto tiene que ser mayor a 0." };
+    }
+    if (cotizacion <= 0) {
+      return {
+        creditoARS: 0,
+        creditoUSD: 0,
+        detallesPago: "conservar",
+        error: "Cargá la cotización para aplicar este pago a la deuda en pesos.",
+      };
+    }
+    const ars = calcularARSDesdeUSD(montoUSD, cotizacion);
+    return {
+      creditoARS: ars,
+      creditoUSD: 0,
+      detallesPago: {
+        tipo: "USD_a_ARS",
+        montoARSEquivalente: ars,
+        montoUSDOriginal: montoUSD,
+        cotizacionPago: cotizacion,
+      },
+    };
+  }
+
+  const eraConversion = tipo === "ARS_a_USD" || tipo === "USD_a_ARS";
+  if (moneda === "USD") {
+    if (montoUSD <= 0) {
+      return { creditoARS: 0, creditoUSD: 0, detallesPago: "conservar", error: "El monto tiene que ser mayor a 0." };
+    }
+    return {
+      creditoARS: 0,
+      creditoUSD: montoUSD,
+      detallesPago: eraConversion ? "borrar" : "conservar",
+    };
+  }
+  if (montoARS <= 0) {
+    return { creditoARS: 0, creditoUSD: 0, detallesPago: "conservar", error: "El monto tiene que ser mayor a 0." };
+  }
+  return {
+    creditoARS: montoARS,
+    creditoUSD: 0,
+    detallesPago: eraConversion ? "borrar" : "conservar",
   };
 }
 
