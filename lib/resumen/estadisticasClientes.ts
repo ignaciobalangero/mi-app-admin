@@ -151,3 +151,173 @@ export function reparacionDelAnio(
   if (!mes || mes.split("-")[1] !== anio) return null;
   return { cliente: nombreCliente(data.cliente), cantidad: 1 };
 }
+
+export type AgruparOrdenes = "dia" | "semana" | "mes" | "diaSemana";
+
+export type FilaOrden = {
+  clave: string;
+  etiqueta: string;
+  cantidad: number;
+};
+
+const DIAS_SEMANA = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+const MESES_CORTOS = ["ene", "feb", "mar", "abr", "may", "jun", "jul", "ago", "sep", "oct", "nov", "dic"];
+
+function fechaValida(anio: number, mes: number, dia: number): Date | null {
+  if (!anio || mes < 1 || mes > 12 || dia < 1 || dia > 31) return null;
+  const fecha = new Date(anio, mes - 1, dia);
+  if (fecha.getFullYear() !== anio || fecha.getMonth() !== mes - 1 || fecha.getDate() !== dia) return null;
+  return fecha;
+}
+
+/** Fecha de ingreso de la orden: d/m/aaaa, ISO o Timestamp. */
+export function fechaIngresoTrabajo(data: Record<string, unknown>): Date | null {
+  const raw = data.fecha;
+  if (raw && typeof raw === "object" && typeof (raw as { toDate?: unknown }).toDate === "function") {
+    const fecha = (raw as { toDate: () => Date }).toDate();
+    if (fecha instanceof Date && !Number.isNaN(fecha.getTime())) {
+      return new Date(fecha.getFullYear(), fecha.getMonth(), fecha.getDate());
+    }
+  }
+
+  const texto = String(raw ?? "").trim();
+  const ar = texto.match(/^(\d{1,2})\/(\d{1,2})\/(\d{2,4})$/);
+  if (ar) {
+    let anio = Number(ar[3]);
+    if (anio < 100) anio += 2000;
+    return fechaValida(anio, Number(ar[2]), Number(ar[1]));
+  }
+
+  const iso = texto.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (iso) return fechaValida(Number(iso[1]), Number(iso[2]), Number(iso[3]));
+  return null;
+}
+
+function inicioSemana(fecha: Date): Date {
+  const copia = new Date(fecha.getFullYear(), fecha.getMonth(), fecha.getDate());
+  const dia = copia.getDay();
+  const diff = dia === 0 ? -6 : 1 - dia;
+  copia.setDate(copia.getDate() + diff);
+  return copia;
+}
+
+function claveDia(fecha: Date): string {
+  return `${fecha.getFullYear()}-${String(fecha.getMonth() + 1).padStart(2, "0")}-${String(fecha.getDate()).padStart(2, "0")}`;
+}
+
+function etiquetaDia(fecha: Date): string {
+  return `${String(fecha.getDate()).padStart(2, "0")}/${String(fecha.getMonth() + 1).padStart(2, "0")}`;
+}
+
+function etiquetaSemana(inicio: Date): string {
+  const fin = new Date(inicio.getFullYear(), inicio.getMonth(), inicio.getDate() + 6);
+  return `${etiquetaDia(inicio)}–${etiquetaDia(fin)}`;
+}
+
+function enPeriodo(fecha: Date, periodo: "mes" | "anio", mes: string, anio: string): boolean {
+  if (periodo === "anio") return String(fecha.getFullYear()) === anio;
+  const [mm, yyyy] = mes.split("-");
+  return fecha.getFullYear() === Number(yyyy) && fecha.getMonth() + 1 === Number(mm);
+}
+
+function diasDelMes(mes: string): Date[] {
+  const [mm, yyyy] = mes.split("-");
+  const mesNum = Number(mm);
+  const anioNum = Number(yyyy);
+  if (!mesNum || !anioNum) return [];
+  const ultimo = new Date(anioNum, mesNum, 0).getDate();
+  return Array.from({ length: ultimo }, (_, i) => new Date(anioNum, mesNum - 1, i + 1));
+}
+
+function semanasDelPeriodo(periodo: "mes" | "anio", mes: string, anio: string): Date[] {
+  const inicio =
+    periodo === "anio"
+      ? new Date(Number(anio), 0, 1)
+      : new Date(Number(mes.split("-")[1]), Number(mes.split("-")[0]) - 1, 1);
+  const fin =
+    periodo === "anio"
+      ? new Date(Number(anio), 11, 31)
+      : new Date(Number(mes.split("-")[1]), Number(mes.split("-")[0]), 0);
+  const semanas: Date[] = [];
+  const cursor = inicioSemana(inicio);
+  while (cursor <= fin) {
+    semanas.push(new Date(cursor.getFullYear(), cursor.getMonth(), cursor.getDate()));
+    cursor.setDate(cursor.getDate() + 7);
+  }
+  return semanas;
+}
+
+/** Órdenes ingresadas en el período, agrupadas para ver qué días entra más trabajo. */
+export function agruparOrdenesIngresadas(
+  trabajos: Record<string, unknown>[],
+  opts: { periodo: "mes" | "anio"; mes: string; anio: string; agrupar: AgruparOrdenes }
+): { filas: FilaOrden[]; total: number; pico: FilaOrden | null } {
+  const conteo = new Map<string, number>();
+  let total = 0;
+  const anioMeses = opts.periodo === "anio" ? opts.anio : opts.mes.split("-")[1];
+
+  for (const trabajo of trabajos) {
+    const fecha = fechaIngresoTrabajo(trabajo);
+    if (!fecha) continue;
+    if (enPeriodo(fecha, opts.periodo, opts.mes, opts.anio)) total += 1;
+
+    const entraAlGrupo =
+      opts.agrupar === "mes"
+        ? String(fecha.getFullYear()) === anioMeses
+        : enPeriodo(fecha, opts.periodo, opts.mes, opts.anio);
+    if (!entraAlGrupo) continue;
+
+    let clave = "";
+    if (opts.agrupar === "dia") clave = claveDia(fecha);
+    else if (opts.agrupar === "semana") clave = claveDia(inicioSemana(fecha));
+    else if (opts.agrupar === "mes") {
+      clave = `${fecha.getFullYear()}-${String(fecha.getMonth() + 1).padStart(2, "0")}`;
+    } else {
+      clave = String(fecha.getDay());
+    }
+    conteo.set(clave, (conteo.get(clave) || 0) + 1);
+  }
+
+  let filas: FilaOrden[] = [];
+  if (opts.agrupar === "dia") {
+    if (opts.periodo === "mes") {
+      filas = diasDelMes(opts.mes).map((fecha) => {
+        const clave = claveDia(fecha);
+        return { clave, etiqueta: etiquetaDia(fecha), cantidad: conteo.get(clave) || 0 };
+      });
+    } else {
+      filas = Array.from(conteo.entries())
+        .map(([clave, cantidad]) => {
+          const [, mes, dia] = clave.split("-");
+          return { clave, etiqueta: `${dia}/${mes}`, cantidad };
+        })
+        .sort((a, b) => b.cantidad - a.cantidad || a.clave.localeCompare(b.clave))
+        .slice(0, 20);
+    }
+  } else if (opts.agrupar === "semana") {
+    filas = semanasDelPeriodo(opts.periodo, opts.mes, opts.anio).map((inicio) => {
+      const clave = claveDia(inicio);
+      return { clave, etiqueta: etiquetaSemana(inicio), cantidad: conteo.get(clave) || 0 };
+    });
+  } else if (opts.agrupar === "mes") {
+    const anio = opts.periodo === "anio" ? opts.anio : opts.mes.split("-")[1];
+    filas = MESES_CORTOS.map((nombre, i) => {
+      const clave = `${anio}-${String(i + 1).padStart(2, "0")}`;
+      return { clave, etiqueta: nombre, cantidad: conteo.get(clave) || 0 };
+    });
+  } else {
+    filas = [1, 2, 3, 4, 5, 6, 0].map((dia) => ({
+      clave: String(dia),
+      etiqueta: DIAS_SEMANA[dia],
+      cantidad: conteo.get(String(dia)) || 0,
+    }));
+  }
+
+  const pico = filas.reduce<FilaOrden | null>((mejor, fila) => {
+    if (fila.cantidad <= 0) return mejor;
+    if (!mejor || fila.cantidad > mejor.cantidad) return fila;
+    return mejor;
+  }, null);
+
+  return { filas, total, pico };
+}
