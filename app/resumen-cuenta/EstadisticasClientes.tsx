@@ -6,6 +6,7 @@ import {
   Bar,
   BarChart,
   Cell,
+  Legend,
   Pie,
   PieChart,
   ResponsiveContainer,
@@ -17,6 +18,7 @@ import { db } from "@/lib/firebase";
 import {
   agruparOrdenesIngresadas,
   agruparPorCliente,
+  agruparReparadosEntregados,
   anioHoy,
   contarVenta,
   inputAMes,
@@ -28,6 +30,7 @@ import {
   totalFilas,
   type AgruparOrdenes,
   type FilaCliente,
+  type FilaEstado,
   type FilaOrden,
 } from "@/lib/resumen/estadisticasClientes";
 
@@ -66,6 +69,7 @@ export default function EstadisticasClientes({ negocioID, mesInicial }: Props) {
   });
   const [trabajos, setTrabajos] = useState<Record<string, unknown>[]>([]);
   const [agruparOrdenes, setAgruparOrdenes] = useState<AgruparOrdenes>("dia");
+  const [agruparEstados, setAgruparEstados] = useState<AgruparOrdenes>("dia");
 
   useEffect(() => {
     if (!negocioID) return;
@@ -167,6 +171,7 @@ export default function EstadisticasClientes({ negocioID, mesInicial }: Props) {
                 onClick={() => {
                   setPeriodo("mes");
                   setAgruparOrdenes("dia");
+                  setAgruparEstados("dia");
                 }}
                 className={`rounded-xl px-4 py-2 text-sm font-bold ${
                   periodo === "mes" ? "bg-[#2c3e50] text-white" : "bg-gray-100 text-gray-700"
@@ -179,6 +184,7 @@ export default function EstadisticasClientes({ negocioID, mesInicial }: Props) {
                 onClick={() => {
                   setPeriodo("anio");
                   setAgruparOrdenes("mes");
+                  setAgruparEstados("mes");
                 }}
                 className={`rounded-xl px-4 py-2 text-sm font-bold ${
                   periodo === "anio" ? "bg-[#2c3e50] text-white" : "bg-gray-100 text-gray-700"
@@ -245,6 +251,14 @@ export default function EstadisticasClientes({ negocioID, mesInicial }: Props) {
           anio={anio}
           agrupar={agruparOrdenes}
           onAgrupar={setAgruparOrdenes}
+        />
+        <TarjetaEstados
+          trabajos={trabajos}
+          periodo={periodo}
+          mes={mes}
+          anio={anio}
+          agrupar={agruparEstados}
+          onAgrupar={setAgruparEstados}
         />
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
           {RUBROS.map((rubro) => (
@@ -391,7 +405,117 @@ function TarjetaOrdenes({
   );
 }
 
-function etiquetaPeriodo(periodo: "mes" | "anio", mes: string, anio: string): string {
+function TarjetaEstados({
+  trabajos,
+  periodo,
+  mes,
+  anio,
+  agrupar,
+  onAgrupar,
+}: {
+  trabajos: Record<string, unknown>[];
+  periodo: "mes" | "anio";
+  mes: string;
+  anio: string;
+  agrupar: AgruparOrdenes;
+  onAgrupar: (valor: AgruparOrdenes) => void;
+}) {
+  const vista = agruparReparadosEntregados(trabajos, { periodo, mes, anio, agrupar });
+  const notaBase =
+    "Reparado: quedó reparado, entregado o pagado, sin los sin reparación. Entregado: quedó entregado o pagado. La fecha es la del último cambio de estado.";
+  const nota =
+    agrupar === "mes"
+      ? `${notaBase} Meses de ${periodo === "anio" ? anio : mes.split("-")[1]}, para comparar.`
+      : agrupar === "dia" && periodo === "anio"
+        ? `${notaBase} Los 20 días del año con más movimiento.`
+        : notaBase;
+
+  return (
+    <section className="bg-white rounded-2xl p-5 shadow-lg border border-gray-200">
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+        <div>
+          <h3 className="text-lg font-bold text-gray-900">Reparados y entregados</h3>
+          <p className="text-sm text-gray-600">
+            {vista.totalReparados.toLocaleString("es-AR")} reparados · {vista.totalEntregados.toLocaleString("es-AR")} entregados en{" "}
+            {etiquetaPeriodo(periodo, mes, anio)}
+          </p>
+        </div>
+        <div className="flex flex-wrap gap-2">
+          {AGRUPAR_ORDENES.map((opcion) => (
+            <button
+              key={opcion.clave}
+              type="button"
+              onClick={() => onAgrupar(opcion.clave)}
+              className={`rounded-xl px-3 py-2 text-sm font-bold ${
+                agrupar === opcion.clave ? "bg-[#2c3e50] text-white" : "bg-gray-100 text-gray-700"
+              }`}
+            >
+              {opcion.titulo}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <p className="mt-4 text-xs text-gray-500">{nota}</p>
+
+      {vista.totalReparados === 0 && vista.totalEntregados === 0 && agrupar !== "mes" ? (
+        <p className="py-10 text-center text-sm text-gray-500">No hay reparados ni entregados en este período.</p>
+      ) : (
+        <>
+          <div className="mt-3 h-72 overflow-x-auto">
+            <div
+              className="h-full"
+              style={{ minWidth: vista.filas.length > 16 ? Math.max(900, vista.filas.length * 28) : undefined }}
+            >
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={vista.filas}>
+                  <XAxis
+                    dataKey="etiqueta"
+                    tick={{ fill: "#374151", fontSize: 11 }}
+                    interval={vista.filas.length > 20 ? 1 : 0}
+                    angle={agrupar === "semana" || vista.filas.length > 16 ? -35 : 0}
+                    textAnchor={agrupar === "semana" || vista.filas.length > 16 ? "end" : "middle"}
+                    height={agrupar === "semana" || vista.filas.length > 16 ? 70 : 30}
+                  />
+                  <YAxis allowDecimals={false} tick={{ fill: "#374151" }} />
+                  <Tooltip
+                    formatter={(value, name) => [
+                      `${Number(value || 0).toLocaleString("es-AR")} celulares`,
+                      name === "reparados" ? "Reparados" : "Entregados",
+                    ]}
+                    labelStyle={{ color: "#374151", fontWeight: "bold" }}
+                  />
+                  <Legend formatter={(value) => (value === "reparados" ? "Reparados" : "Entregados")} />
+                  <Bar dataKey="reparados" fill="#d68910" radius={[4, 4, 0, 0]} />
+                  <Bar dataKey="entregados" fill="#0e6655" radius={[4, 4, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+          </div>
+          <ol className="mt-3 max-h-52 space-y-1 overflow-y-auto">
+            {vista.filas
+              .filter(
+                (fila: FilaEstado) =>
+                  fila.reparados > 0 ||
+                  fila.entregados > 0 ||
+                  agrupar === "diaSemana" ||
+                  (agrupar === "dia" && periodo === "mes")
+              )
+              .map((fila) => (
+                <li key={fila.clave} className="flex items-center gap-2 text-sm">
+                  <span className="min-w-0 flex-1 truncate text-gray-800">{fila.etiqueta}</span>
+                  <span className="font-semibold text-[#d68910]">{fila.reparados.toLocaleString("es-AR")} rep.</span>
+                  <span className="font-semibold text-[#0e6655]">{fila.entregados.toLocaleString("es-AR")} ent.</span>
+                </li>
+              ))}
+          </ol>
+        </>
+      )}
+    </section>
+  );
+}
+
+function etiquetaPeriodo(periodo: "mes" | "anio" | string, mes: string, anio: string): string {
   if (periodo === "anio") return anio;
   const [mm, yyyy] = mes.split("-");
   const nombres = [

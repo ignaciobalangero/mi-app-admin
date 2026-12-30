@@ -2,6 +2,7 @@ import {
   clasificarProductoStock,
   type ProductoStockLike,
 } from "@/lib/ventasStockProducto";
+import { trabajoSinReparacion } from "@/lib/trabajosFiltros";
 
 export type FilaCliente = {
   cliente: string;
@@ -170,9 +171,7 @@ function fechaValida(anio: number, mes: number, dia: number): Date | null {
   return fecha;
 }
 
-/** Fecha de ingreso de la orden: d/m/aaaa, ISO o Timestamp. */
-export function fechaIngresoTrabajo(data: Record<string, unknown>): Date | null {
-  const raw = data.fecha;
+function fechaDesdeCampo(raw: unknown): Date | null {
   if (raw && typeof raw === "object" && typeof (raw as { toDate?: unknown }).toDate === "function") {
     const fecha = (raw as { toDate: () => Date }).toDate();
     if (fecha instanceof Date && !Number.isNaN(fecha.getTime())) {
@@ -191,6 +190,16 @@ export function fechaIngresoTrabajo(data: Record<string, unknown>): Date | null 
   const iso = texto.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (iso) return fechaValida(Number(iso[1]), Number(iso[2]), Number(iso[3]));
   return null;
+}
+
+/** Fecha de ingreso de la orden: d/m/aaaa, ISO o Timestamp. */
+export function fechaIngresoTrabajo(data: Record<string, unknown>): Date | null {
+  return fechaDesdeCampo(data.fecha);
+}
+
+/** Fecha del último cambio de estado. */
+export function fechaEstadoTrabajo(data: Record<string, unknown>): Date | null {
+  return fechaDesdeCampo(data.fechaModificacion) || fechaDesdeCampo(data.fecha);
 }
 
 function inicioSemana(fecha: Date): Date {
@@ -320,4 +329,127 @@ export function agruparOrdenesIngresadas(
   }, null);
 
   return { filas, total, pico };
+}
+
+export type FilaEstado = {
+  clave: string;
+  etiqueta: string;
+  reparados: number;
+  entregados: number;
+};
+
+function estadoTrabajo(data: Record<string, unknown>): string {
+  return String(data.estado || "").trim().toUpperCase();
+}
+
+function esSinReparacion(data: Record<string, unknown>): boolean {
+  return trabajoSinReparacion({
+    estado: String(data.estado || ""),
+    sinReparacion: data.sinReparacion === true,
+  });
+}
+
+function claveAgrupada(fecha: Date, agrupar: AgruparOrdenes): string {
+  if (agrupar === "dia") return claveDia(fecha);
+  if (agrupar === "semana") return claveDia(inicioSemana(fecha));
+  if (agrupar === "mes") return `${fecha.getFullYear()}-${String(fecha.getMonth() + 1).padStart(2, "0")}`;
+  return String(fecha.getDay());
+}
+
+function filasVacias(
+  opts: { periodo: "mes" | "anio"; mes: string; anio: string; agrupar: AgruparOrdenes },
+  claves: Iterable<string>
+): { clave: string; etiqueta: string }[] {
+  if (opts.agrupar === "dia") {
+    if (opts.periodo === "mes") {
+      return diasDelMes(opts.mes).map((fecha) => ({ clave: claveDia(fecha), etiqueta: etiquetaDia(fecha) }));
+    }
+    return Array.from(claves)
+      .map((clave) => {
+        const [, mes, dia] = clave.split("-");
+        return { clave, etiqueta: `${dia}/${mes}` };
+      })
+      .sort((a, b) => a.clave.localeCompare(b.clave));
+  }
+  if (opts.agrupar === "semana") {
+    return semanasDelPeriodo(opts.periodo, opts.mes, opts.anio).map((inicio) => ({
+      clave: claveDia(inicio),
+      etiqueta: etiquetaSemana(inicio),
+    }));
+  }
+  if (opts.agrupar === "mes") {
+    const anio = opts.periodo === "anio" ? opts.anio : opts.mes.split("-")[1];
+    return MESES_CORTOS.map((nombre, i) => ({
+      clave: `${anio}-${String(i + 1).padStart(2, "0")}`,
+      etiqueta: nombre,
+    }));
+  }
+  return [1, 2, 3, 4, 5, 6, 0].map((dia) => ({
+    clave: String(dia),
+    etiqueta: DIAS_SEMANA[dia],
+  }));
+}
+
+/**
+ * Celulares reparados o entregados por día.
+ * Reparado: quedó reparado, entregado o pagado, salvo sin reparación.
+ * Entregado: quedó entregado o pagado.
+ * La fecha es la del último cambio de estado.
+ */
+export function agruparReparadosEntregados(
+  trabajos: Record<string, unknown>[],
+  opts: { periodo: "mes" | "anio"; mes: string; anio: string; agrupar: AgruparOrdenes }
+): { filas: FilaEstado[]; totalReparados: number; totalEntregados: number } {
+  const reparados = new Map<string, number>();
+  const entregados = new Map<string, number>();
+  let totalReparados = 0;
+  let totalEntregados = 0;
+  const anioMeses = opts.periodo === "anio" ? opts.anio : opts.mes.split("-")[1];
+
+  for (const trabajo of trabajos) {
+    const fecha = fechaEstadoTrabajo(trabajo);
+    if (!fecha) continue;
+    const estado = estadoTrabajo(trabajo);
+    const reparado =
+      !esSinReparacion(trabajo) && (estado === "REPARADO" || estado === "ENTREGADO" || estado === "PAGADO");
+    const entregado = estado === "ENTREGADO" || estado === "PAGADO";
+    if (!reparado && !entregado) continue;
+
+    if (enPeriodo(fecha, opts.periodo, opts.mes, opts.anio)) {
+      if (reparado) totalReparados += 1;
+      if (entregado) totalEntregados += 1;
+    }
+
+    const entraAlGrupo =
+      opts.agrupar === "mes"
+        ? String(fecha.getFullYear()) === anioMeses
+        : enPeriodo(fecha, opts.periodo, opts.mes, opts.anio);
+    if (!entraAlGrupo) continue;
+
+    const clave = claveAgrupada(fecha, opts.agrupar);
+    if (reparado) reparados.set(clave, (reparados.get(clave) || 0) + 1);
+    if (entregado) entregados.set(clave, (entregados.get(clave) || 0) + 1);
+  }
+
+  const claves = new Set(Array.from(reparados.keys()).concat(Array.from(entregados.keys())));
+  let base = filasVacias(opts, claves);
+  if (opts.agrupar === "dia" && opts.periodo === "anio") {
+    base = base
+      .map((fila) => ({
+        ...fila,
+        total: (reparados.get(fila.clave) || 0) + (entregados.get(fila.clave) || 0),
+      }))
+      .sort((a, b) => b.total - a.total || a.clave.localeCompare(b.clave))
+      .slice(0, 20)
+      .map(({ clave, etiqueta }) => ({ clave, etiqueta }));
+  }
+
+  const filas = base.map((fila) => ({
+    clave: fila.clave,
+    etiqueta: fila.etiqueta,
+    reparados: reparados.get(fila.clave) || 0,
+    entregados: entregados.get(fila.clave) || 0,
+  }));
+
+  return { filas, totalReparados, totalEntregados };
 }
