@@ -1,8 +1,8 @@
 "use client";
 
 import { useState, useEffect } from "react";
-import { doc, updateDoc, getDocs, collection, getDoc, runTransaction, query, where, limit, serverTimestamp, increment, type QueryDocumentSnapshot, type Transaction } from "firebase/firestore";
-import { textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
+import { doc, getDocs, collection, getDoc, updateDoc } from "firebase/firestore";
+import { guardarTrabajoConSaldo, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import { db } from "@/lib/firebase";
 import { Combobox } from "@headlessui/react";
 import CampoFotosTrabajo from "@/components/CampoFotosTrabajo";
@@ -56,34 +56,6 @@ interface Props {
   onClose: () => void;
   onSave: () => Promise<void>;
   negocioID: string;
-}
-
-function montoPorMoneda(moneda: string, monto: number): { ars: number; usd: number } {
-  return moneda === "USD" ? { ars: 0, usd: monto } : { ars: monto, usd: 0 };
-}
-
-async function buscarClienteDoc(
-  negocioID: string,
-  nombre: string
-): Promise<QueryDocumentSnapshot | null> {
-  const nombreBuscado = nombre.trim();
-  if (!nombreBuscado) return null;
-
-  const clientesRef = collection(db, `negocios/${negocioID}/clientes`);
-  const exactSnap = await getDocs(
-    query(clientesRef, where("nombre", "==", nombreBuscado), limit(1))
-  );
-  if (!exactSnap.empty) return exactSnap.docs[0];
-
-  const todosSnap = await getDocs(query(clientesRef, limit(500)));
-  const nombreLower = nombreBuscado.toLowerCase();
-  return (
-    todosSnap.docs.find((d) => {
-      const data = d.data();
-      const n = (data.nombre ?? data.cliente ?? "").trim();
-      return n.toLowerCase() === nombreLower;
-    }) ?? null
-  );
 }
 
 export default function ModalEditar({ trabajo, isOpen, onClose, onSave, negocioID }: Props) {
@@ -217,17 +189,8 @@ export default function ModalEditar({ trabajo, isOpen, onClose, onSave, negocioI
   const guardarCambios = async () => {
     if (!trabajo || !negocioID) return;
 
-    const precioAnterior = Number(trabajo.precio ?? 0);
     const nuevoPrecio = Number(formulario.precio) || 0;
-    const estadoNormalizado = trabajo.estado?.toString().trim().toUpperCase();
-    const estadoValido = estadoNormalizado === "ENTREGADO" || estadoNormalizado === "PAGADO";
-    const moneda = (trabajo.moneda ?? "ARS").toString().trim().toUpperCase() || "ARS";
-    const nombreAnterior = String(trabajo.cliente ?? "").trim();
     const nombreNuevo = String(formulario.cliente || clienteInput || "").trim();
-    const clienteCambio = nombreAnterior.toLowerCase() !== nombreNuevo.toLowerCase();
-    const precioCambio = precioAnterior !== nuevoPrecio;
-
-    const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${trabajo.firebaseId}`);
 
     let firmaClienteUrl = String(trabajo.firmaClienteUrl || "").trim();
     if (firmaCliente?.startsWith("data:image/")) {
@@ -265,67 +228,15 @@ export default function ModalEditar({ trabajo, isOpen, onClose, onSave, negocioI
 
     setGuardando(true);
     try {
-      if (!estadoValido || (!clienteCambio && !precioCambio)) {
-        await updateDoc(trabajoRef, updatesTrabajo);
-        await onSave();
-        handleClose();
-        console.log("✅ Trabajo actualizado correctamente");
-        return;
-      }
-
-      const clienteAnteriorDoc = clienteCambio
-        ? await buscarClienteDoc(negocioID, nombreAnterior)
-        : null;
-      const clienteNuevoDoc = await buscarClienteDoc(negocioID, nombreNuevo);
-
-      const faltaFicha =
-        (clienteCambio && (!clienteNuevoDoc || !clienteAnteriorDoc)) ||
-        (!clienteCambio && precioCambio && !clienteNuevoDoc);
-      if (faltaFicha) {
-        alert(
-          textoFalloSaldo(
-            clienteCambio && !clienteNuevoDoc ? nombreNuevo : nombreAnterior
-          )
-        );
-        return;
-      }
-
-      const moverSaldo = (
-        ref: NonNullable<typeof clienteNuevoDoc>,
-        ars: number,
-        usd: number,
-        transaction: Transaction
-      ) => {
-        if (ars === 0 && usd === 0) return;
-        transaction.update(ref.ref, {
-          saldoARS: increment(ars),
-          saldoUSD: increment(usd),
-          ultimaActualizacion: serverTimestamp(),
-        });
-      };
-
-      await runTransaction(db, async (transaction) => {
-        transaction.update(trabajoRef, updatesTrabajo);
-
-        const cambiaDeCliente =
-          clienteCambio &&
-          clienteAnteriorDoc &&
-          clienteNuevoDoc &&
-          clienteAnteriorDoc.id !== clienteNuevoDoc.id;
-
-        if (cambiaDeCliente && clienteAnteriorDoc && clienteNuevoDoc) {
-          const quitar = montoPorMoneda(moneda, precioAnterior);
-          const poner = montoPorMoneda(moneda, nuevoPrecio);
-          moverSaldo(clienteAnteriorDoc, -quitar.ars, -quitar.usd, transaction);
-          moverSaldo(clienteNuevoDoc, poner.ars, poner.usd, transaction);
-          return;
-        }
-
-        if (precioCambio && clienteNuevoDoc) {
-          const delta = montoPorMoneda(moneda, nuevoPrecio - precioAnterior);
-          moverSaldo(clienteNuevoDoc, delta.ars, delta.usd, transaction);
-        }
+      const movimiento = await guardarTrabajoConSaldo({
+        negocioID,
+        trabajoId: trabajo.firebaseId,
+        cambios: updatesTrabajo,
       });
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(nombreNuevo || String(trabajo.cliente ?? ""), movimiento.motivo, movimiento.detalle));
+        return;
+      }
 
       await onSave();
       handleClose();

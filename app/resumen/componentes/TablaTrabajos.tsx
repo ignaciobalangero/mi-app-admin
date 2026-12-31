@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { doc, updateDoc, deleteDoc, getDoc, serverTimestamp } from "firebase/firestore";
+import { doc, updateDoc, getDoc, serverTimestamp } from "firebase/firestore";
 import { db } from "@/lib/firebase";
 import ModalRepuestos from "./ModalRepuestos";
 import ModalPago from "./ModalPago";
@@ -17,7 +17,7 @@ import {
   trabajoEsGarantia,
   trabajoSinReparacion,
 } from "@/lib/trabajosFiltros";
-import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
+import { guardarTrabajoConSaldo, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 
 interface Trabajo {
   firebaseId: string;
@@ -193,67 +193,30 @@ export default function TablaTrabajos({
     nuevoEstado: string,
     imeiToSave?: string
   ) => {
-    const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${trabajo.firebaseId}`);
-
-    const estadoAnteriorNorm = estadoAnterior?.toString().trim().toUpperCase();
-    const nuevoEstadoNorm = nuevoEstado?.toString().trim().toUpperCase();
-    const estadoAnteriorValido = estadoAnteriorNorm === "ENTREGADO" || estadoAnteriorNorm === "PAGADO";
-    const nuevoEstadoValido = nuevoEstadoNorm === "ENTREGADO" || nuevoEstadoNorm === "PAGADO";
-
-    const precio = Number(trabajo.precio ?? 0);
-    const moneda = (trabajo.moneda?.toString().trim().toUpperCase()) || "ARS";
-
-    let deltaARS = 0;
-    let deltaUSD = 0;
-
-    if (!estadoAnteriorValido && nuevoEstadoValido && precio > 0) {
-      deltaARS = moneda === "ARS" ? precio : 0;
-      deltaUSD = moneda === "USD" ? precio : 0;
-    } else if (estadoAnteriorValido && !nuevoEstadoValido && precio > 0) {
-      deltaARS = moneda === "ARS" ? -precio : 0;
-      deltaUSD = moneda === "USD" ? -precio : 0;
-    }
-
-    const hayCambioSaldo = deltaARS !== 0 || deltaUSD !== 0;
-
     const fechaModificacion = new Date().toLocaleDateString("es-AR");
-    const payloadTrabajo: any = {
+    const payloadTrabajo: Record<string, unknown> = {
       estado: nuevoEstado,
       fechaModificacion,
       ...payloadMarcasEstadoAlCambiar(trabajo, nuevoEstado),
     };
     if (imeiToSave) payloadTrabajo.imei = imeiToSave;
 
-    const avisarWhatsapp = () =>
-      notificarWhatsappTrabajoSiConfigurado(
-        negocioID,
-        trabajo,
-        estadoAnterior,
-        nuevoEstado
-      );
-
-    if (!hayCambioSaldo) {
-      await updateDoc(trabajoRef, payloadTrabajo);
-      await avisarWhatsapp();
-      await onRecargar();
-      return;
-    }
-
-    const movimiento = await conSaldoCliente(
+    const movimiento = await guardarTrabajoConSaldo({
       negocioID,
-      String(trabajo.cliente ?? ""),
-      deltaARS,
-      deltaUSD,
-      (tx) => {
-        tx.update(trabajoRef, payloadTrabajo);
-      }
-    );
+      trabajoId: trabajo.firebaseId,
+      cambios: payloadTrabajo,
+    });
     if (!movimiento.ok) {
       alert(textoFalloSaldo(String(trabajo.cliente ?? ""), movimiento.motivo, movimiento.detalle));
       return;
     }
 
-    await avisarWhatsapp();
+    await notificarWhatsappTrabajoSiConfigurado(
+      negocioID,
+      trabajo,
+      estadoAnterior,
+      nuevoEstado
+    );
     await onRecargar();
   };
 
@@ -278,10 +241,8 @@ const actualizarCampo = async (firebaseId: string, campo: "precio" | "costo", va
   if (!trabajoActual || !negocioID) return;
 
   const precioAnterior = Number(trabajoActual.precio ?? 0);
+  const costoAnterior = Number(trabajoActual.costo ?? 0);
   const valorNum = Number(valor);
-  const estadoNormalizado = trabajoActual.estado?.toString().trim().toUpperCase();
-  const estadoValido = estadoNormalizado === "ENTREGADO" || estadoNormalizado === "PAGADO";
-  const moneda = (trabajoActual.moneda?.toString().trim().toUpperCase()) || "ARS";
 
   setTrabajos(prev => prev.map(t =>
     t.firebaseId === firebaseId ? { ...t, [campo]: valorNum } : t
@@ -289,7 +250,7 @@ const actualizarCampo = async (firebaseId: string, campo: "precio" | "costo", va
 
   const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${firebaseId}`);
 
-  if (campo !== "precio" || !estadoValido || precioAnterior === valorNum) {
+  if (campo !== "precio") {
     await updateDoc(trabajoRef, {
       [campo]: valorNum,
       ultimaActualizacion: new Date().toISOString()
@@ -297,22 +258,17 @@ const actualizarCampo = async (firebaseId: string, campo: "precio" | "costo", va
     return;
   }
 
-  const delta = valorNum - precioAnterior;
-  const movimiento = await conSaldoCliente(
+  const movimiento = await guardarTrabajoConSaldo({
     negocioID,
-    String(trabajoActual.cliente ?? ""),
-    moneda === "ARS" ? delta : 0,
-    moneda === "USD" ? delta : 0,
-    (tx) => {
-      tx.update(trabajoRef, {
-        precio: valorNum,
-        ultimaActualizacion: new Date().toISOString(),
-      });
-    }
-  );
+    trabajoId: firebaseId,
+    cambios: {
+      precio: valorNum,
+      ultimaActualizacion: new Date().toISOString(),
+    },
+  });
   if (!movimiento.ok) {
     setTrabajos((prev) =>
-      prev.map((t) => (t.firebaseId === firebaseId ? { ...t, precio: precioAnterior } : t))
+      prev.map((t) => (t.firebaseId === firebaseId ? { ...t, precio: precioAnterior, costo: costoAnterior } : t))
     );
     alert(textoFalloSaldo(String(trabajoActual.cliente ?? ""), movimiento.motivo, movimiento.detalle));
   }
@@ -332,48 +288,19 @@ const confirmarEliminar = (firebaseId: string) => {
 const eliminarTrabajo = async () => {
   if (!trabajoAEliminar || !negocioID) return;
   
-  const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${trabajoAEliminar}`);
-  
   try {
-    // 1. Obtener datos del trabajo desde Firestore ANTES de cualquier borrado
-    const trabajoSnap = await getDoc(trabajoRef);
-    if (!trabajoSnap.exists()) {
-      console.error("❌ Trabajo no encontrado");
+    const trabajoSnap = await getDoc(doc(db, `negocios/${negocioID}/trabajos/${trabajoAEliminar}`));
+    const nombreBuscado = String(trabajoSnap.data()?.cliente ?? "").trim();
+    const movimiento = await guardarTrabajoConSaldo({
+      negocioID,
+      trabajoId: trabajoAEliminar,
+      borrar: true,
+    });
+    if (!movimiento.ok) {
+      alert(textoFalloSaldo(nombreBuscado, movimiento.motivo, movimiento.detalle));
       setMostrarConfirmarEliminar(false);
       setTrabajoAEliminar(null);
       return;
-    }
-    
-    const trabajoData = trabajoSnap.data();
-    const nombreBuscado = String(trabajoData.cliente ?? "").trim();
-    const precioNum = Number(trabajoData.precio ?? 0);
-
-    console.log("DEBUG ESTADO:", trabajoData.estado);
-    const estadoNormalizado = trabajoData.estado?.toString().toUpperCase().trim();
-    const debeActualizarSaldo =
-      precioNum > 0 &&
-      (estadoNormalizado === "ENTREGADO" || estadoNormalizado === "PAGADO");
-
-    if (debeActualizarSaldo) {
-      const moneda = (trabajoData.moneda?.toString().trim().toUpperCase()) || "ARS";
-      const movimiento = await conSaldoCliente(
-        negocioID,
-        nombreBuscado,
-        moneda === "ARS" ? -precioNum : 0,
-        moneda === "USD" ? -precioNum : 0,
-        (tx) => {
-          tx.delete(trabajoRef);
-        }
-      );
-      if (!movimiento.ok) {
-        alert(textoFalloSaldo(nombreBuscado, movimiento.motivo, movimiento.detalle));
-        setMostrarConfirmarEliminar(false);
-        setTrabajoAEliminar(null);
-        return;
-      }
-    } else {
-      console.log("Saldo no afectado porque el estado es:", trabajoData.estado);
-      await deleteDoc(trabajoRef);
     }
     
     // ✅ Actualizar estado local inmediatamente

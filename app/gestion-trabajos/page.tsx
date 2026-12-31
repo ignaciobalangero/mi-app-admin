@@ -12,7 +12,6 @@ import {
   collection,
   getCountFromServer,
   getDocs,
-  deleteDoc,
   doc,
   getDoc,
   query,
@@ -28,7 +27,7 @@ import PanelFiltrosOrdenes, {
   ESTADOS_GESTION,
 } from "@/components/PanelFiltrosOrdenes";
 import { trabajoSinCosto, trabajoSinPrecio, trabajoEsGarantia, trabajoSinReparacion } from "@/lib/trabajosFiltros";
-import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
+import { guardarTrabajoConSaldo, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 
 interface Trabajo {
   firebaseId: string;
@@ -190,44 +189,17 @@ export default function GestionTrabajosPage() {
     const confirmar = window.confirm("¿Estás seguro que querés eliminar este trabajo? Esta acción no se puede deshacer.");
     if (!confirmar) return;
   
-    const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${firebaseId}`);
-  
     try {
-      // 1. Obtener datos del trabajo desde Firestore ANTES de cualquier borrado
-      const trabajoSnap = await getDoc(trabajoRef);
-      if (!trabajoSnap.exists()) {
-        console.error("❌ Trabajo no encontrado");
+      const trabajoSnap = await getDoc(doc(db, `negocios/${negocioID}/trabajos/${firebaseId}`));
+      const nombreBuscado = String(trabajoSnap.data()?.cliente ?? "").trim();
+      const movimiento = await guardarTrabajoConSaldo({
+        negocioID,
+        trabajoId: firebaseId,
+        borrar: true,
+      });
+      if (!movimiento.ok) {
+        alert(textoFalloSaldo(nombreBuscado, movimiento.motivo, movimiento.detalle));
         return;
-      }
-      
-      const trabajoData = trabajoSnap.data();
-      const nombreBuscado = String(trabajoData.cliente ?? "").trim();
-      const precioNum = Number(trabajoData.precio ?? 0);
-
-      console.log("DEBUG ESTADO:", trabajoData.estado);
-      const estadoNormalizado = trabajoData.estado?.toString().toUpperCase().trim();
-      const debeActualizarSaldo =
-        precioNum > 0 &&
-        (estadoNormalizado === "ENTREGADO" || estadoNormalizado === "PAGADO");
-
-      if (debeActualizarSaldo) {
-        const moneda = (trabajoData.moneda?.toString().trim().toUpperCase()) || "ARS";
-        const movimiento = await conSaldoCliente(
-          negocioID,
-          nombreBuscado,
-          moneda === "ARS" ? -precioNum : 0,
-          moneda === "USD" ? -precioNum : 0,
-          (tx) => {
-            tx.delete(trabajoRef);
-          }
-        );
-        if (!movimiento.ok) {
-          alert(textoFalloSaldo(nombreBuscado, movimiento.motivo, movimiento.detalle));
-          return;
-        }
-      } else {
-        console.log("Saldo no afectado porque el estado es:", trabajoData.estado);
-        await deleteDoc(trabajoRef);
       }
       
       setTrabajos((prev) => prev.filter((t) => t.firebaseId !== firebaseId));

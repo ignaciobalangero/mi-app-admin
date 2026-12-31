@@ -19,7 +19,7 @@ import {
   trabajoEsGarantia,
   trabajoSinReparacion,
 } from "@/lib/trabajosFiltros";
-import { conSaldoCliente, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
+import { guardarTrabajoConSaldo, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 
 interface Trabajo {
   firebaseId: string;
@@ -182,42 +182,21 @@ export default function TablaTrabajos({
   const aplicarCambioEstadoConIMEI = async (trabajo: Trabajo, estadoAnterior: string, nuevoEstado: string, imeiToSave?: string) => {
     if (!negocioID) return;
 
-    const ref = doc(db, `negocios/${negocioID}/trabajos/${trabajo.firebaseId}`);
-
     const hoy = new Date();
     const fechaModificacion = hoy.toLocaleDateString("es-AR");
 
-    const updates: any = {
+    const updates: Record<string, unknown> = {
       fechaModificacion,
       estado: nuevoEstado,
       ...payloadMarcasEstadoAlCambiar(trabajo, nuevoEstado),
     };
     if (imeiToSave) updates.imei = imeiToSave;
 
-    const estadosValidos = ["ENTREGADO", "PAGADO"];
-    const estadoAnteriorValido = estadosValidos.includes(estadoAnterior);
-    const nuevoEstadoValido = estadosValidos.includes(nuevoEstado);
-    const precio = Number(trabajo.precio ?? 0);
-    const moneda = trabajo.moneda || "ARS";
-    let deltaARS = 0;
-    let deltaUSD = 0;
-    if (!estadoAnteriorValido && nuevoEstadoValido && precio > 0) {
-      deltaARS = moneda === "ARS" ? precio : 0;
-      deltaUSD = moneda === "USD" ? precio : 0;
-    } else if (estadoAnteriorValido && !nuevoEstadoValido && precio > 0) {
-      deltaARS = moneda === "ARS" ? -precio : 0;
-      deltaUSD = moneda === "USD" ? -precio : 0;
-    }
-
-    const movimiento = await conSaldoCliente(
+    const movimiento = await guardarTrabajoConSaldo({
       negocioID,
-      trabajo.cliente,
-      deltaARS,
-      deltaUSD,
-      (tx) => {
-        tx.update(ref, updates);
-      }
-    );
+      trabajoId: trabajo.firebaseId,
+      cambios: updates,
+    });
     if (!movimiento.ok) {
       alert(textoFalloSaldo(trabajo.cliente, movimiento.motivo, movimiento.detalle));
       return;

@@ -10,7 +10,7 @@ import { db } from "@/lib/firebase";
 import { useRol } from "@/lib/useRol";
 import { etiquetaEstadoTrabajo } from "@/lib/trabajosFotos";
 import { payloadMarcasEstadoAlCambiar } from "@/lib/trabajosFiltros";
-import { actualizarSaldoClienteNegocio } from "@/lib/actualizarSaldoCliente";
+import { guardarTrabajoConSaldo, textoFalloSaldo } from "@/lib/actualizarSaldoCliente";
 import { notificarWhatsappTrabajoSiConfigurado } from "@/lib/whatsapp/notificarEstadoTrabajoCliente";
 import PanelRepuestosTaller from "./PanelRepuestosTaller";
 
@@ -169,25 +169,18 @@ export default function TallerTrabajoPage() {
     setAviso("");
     try {
       const fechaModificacion = new Date().toLocaleDateString("es-AR");
-      await updateDoc(doc(db, `negocios/${negocioID}/trabajos/${staff.firebaseId}`), {
-        estado: nuevoEstado,
-        fechaModificacion,
-        ...payloadMarcasEstadoAlCambiar(staff, nuevoEstado),
+      const movimiento = await guardarTrabajoConSaldo({
+        negocioID,
+        trabajoId: staff.firebaseId,
+        cambios: {
+          estado: nuevoEstado,
+          fechaModificacion,
+          ...payloadMarcasEstadoAlCambiar(staff, nuevoEstado),
+        },
       });
-
-      const estadosValidos = ["ENTREGADO", "PAGADO"];
-      const precio = Number(staff.precio || 0);
-      const moneda = staff.moneda || "ARS";
-      const entro = !estadosValidos.includes(estadoAnterior) && estadosValidos.includes(nuevoEstado);
-      const salio = estadosValidos.includes(estadoAnterior) && !estadosValidos.includes(nuevoEstado);
-      if ((entro || salio) && precio > 0 && staff.cliente) {
-        const signo = entro ? 1 : -1;
-        await actualizarSaldoClienteNegocio(
-          negocioID,
-          staff.cliente,
-          moneda === "ARS" ? signo * precio : 0,
-          moneda === "USD" ? signo * precio : 0
-        );
+      if (!movimiento.ok) {
+        setAviso(textoFalloSaldo(staff.cliente, movimiento.motivo, movimiento.detalle));
+        return;
       }
 
       await notificarWhatsappTrabajoSiConfigurado(

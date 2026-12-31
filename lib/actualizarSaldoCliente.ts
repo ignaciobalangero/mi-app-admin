@@ -796,3 +796,152 @@ export async function guardarEdicionPagoConSaldo(opts: {
     return { ok: false, motivo: "error", detalle };
   }
 }
+
+function estadoTrabajoEnCuenta(estado: unknown): boolean {
+  const normalizado = String(estado || "").trim().toUpperCase();
+  return normalizado === "ENTREGADO" || normalizado === "PAGADO";
+}
+
+function impactoCuentaDeTrabajo(data: DocumentData | null): {
+  cliente: string;
+  clienteId: string;
+  ars: number;
+  usd: number;
+} {
+  if (!data) return { cliente: "", clienteId: "", ars: 0, usd: 0 };
+  const cliente = limpiarNombreClienteExacto(String(data.cliente ?? ""));
+  const clienteId = String(data.clienteId ?? "").trim();
+  if (!estadoTrabajoEnCuenta(data.estado)) return { cliente, clienteId, ars: 0, usd: 0 };
+  const precio = Number(data.precio ?? 0);
+  if (!Number.isFinite(precio) || precio === 0) return { cliente, clienteId, ars: 0, usd: 0 };
+  const usd = String(data.moneda || "ARS").trim().toUpperCase() === "USD";
+  return { cliente, clienteId, ars: usd ? 0 : precio, usd: usd ? precio : 0 };
+}
+
+/**
+ * Guarda o borra una orden y mueve la cuenta con el precio y el estado que están en Firebase.
+ * Sirve para cambiar el precio las veces que haga falta: cada guardado usa el valor actual,
+ * no el que tenía la pantalla.
+ */
+export async function guardarTrabajoConSaldo(args: {
+  negocioID: string;
+  trabajoId: string;
+  cambios?: DocumentData;
+  borrar?: boolean;
+}): Promise<ResultadoActualizarSaldo> {
+  const negocioID = String(args.negocioID || "").trim();
+  const trabajoId = String(args.trabajoId || "").trim();
+  const borrar = args.borrar === true;
+  const cambios = args.cambios || {};
+  if (!negocioID || !trabajoId) return { ok: false, motivo: "sin_datos" };
+  if (!borrar && Object.keys(cambios).length === 0) return { ok: true };
+
+  const trabajoRef = doc(db, `negocios/${negocioID}/trabajos/${trabajoId}`);
+  let nombreAviso = limpiarNombreClienteExacto(String(cambios.cliente ?? ""));
+
+  try {
+    const previo = await getDoc(trabajoRef);
+    if (!previo.exists()) {
+      return borrar ? { ok: true } : { ok: false, motivo: "error", detalle: "La orden ya no existe." };
+    }
+
+    const actual = previo.data() || {};
+    nombreAviso =
+      nombreAviso || limpiarNombreClienteExacto(String(actual.cliente ?? ""));
+    const siguiente = borrar ? null : { ...actual, ...cambios };
+    const impactoPrevio = impactoCuentaDeTrabajo(actual);
+    const impactoSiguiente = impactoCuentaDeTrabajo(siguiente);
+    const fichas = new Map<string, ClienteRef>();
+
+    const pedirFicha = async (impacto: { cliente: string; clienteId: string; ars: number; usd: number }) => {
+      if (impacto.ars === 0 && impacto.usd === 0) return;
+      if (!impacto.cliente && !impacto.clienteId) {
+        throw new Error("Cliente no encontrado");
+      }
+      const clave = impacto.clienteId || impacto.cliente.toLowerCase();
+      if (fichas.has(clave) || fichas.has(impacto.cliente.toLowerCase())) return;
+      const ficha = await encontrarClienteParaSaldo(negocioID, impacto.cliente, impacto.clienteId || undefined);
+      if (!ficha) throw new Error("Cliente no encontrado");
+      fichas.set(clave, ficha);
+      if (impacto.cliente) fichas.set(impacto.cliente.toLowerCase(), ficha);
+    };
+
+    await pedirFicha(impactoPrevio);
+    await pedirFicha(impactoSiguiente);
+
+    const fichaDe = (impacto: { cliente: string; clienteId: string }) =>
+      (impacto.clienteId && fichas.get(impacto.clienteId)) ||
+      (impacto.cliente && fichas.get(impacto.cliente.toLowerCase())) ||
+      null;
+
+    await runTransaction(db, async (tx) => {
+      const frescoSnap = await tx.get(trabajoRef);
+      if (!frescoSnap.exists()) {
+        if (borrar) return;
+        throw new Error("La orden ya no existe.");
+      }
+
+      const fresco = frescoSnap.data() || {};
+      const frescoSiguiente = borrar ? null : { ...fresco, ...cambios };
+      const viejo = impactoCuentaDeTrabajo(fresco);
+      const nuevo = impactoCuentaDeTrabajo(frescoSiguiente);
+
+      const fichaVieja = viejo.ars !== 0 || viejo.usd !== 0 ? fichaDe(viejo) : null;
+      const fichaNueva = nuevo.ars !== 0 || nuevo.usd !== 0 ? fichaDe(nuevo) : null;
+      if ((viejo.ars !== 0 || viejo.usd !== 0) && !fichaVieja) throw new Error("Cliente no encontrado");
+      if ((nuevo.ars !== 0 || nuevo.usd !== 0) && !fichaNueva) throw new Error("Cliente no encontrado");
+
+      const snapViejo = fichaVieja ? await tx.get(fichaVieja.ref) : null;
+      const snapNuevo =
+        fichaNueva && (!fichaVieja || fichaNueva.ref.path !== fichaVieja.ref.path)
+          ? await tx.get(fichaNueva.ref)
+          : snapViejo;
+      if (fichaVieja && !snapViejo?.exists()) throw new Error("Cliente no encontrado");
+      if (fichaNueva && !snapNuevo?.exists()) throw new Error("Cliente no encontrado");
+
+      const misma = Boolean(fichaVieja && fichaNueva && fichaVieja.ref.path === fichaNueva.ref.path);
+      if (misma && fichaVieja) {
+        const deltaARS = nuevo.ars - viejo.ars;
+        const deltaUSD = nuevo.usd - viejo.usd;
+        if (deltaARS !== 0 || deltaUSD !== 0) {
+          tx.update(fichaVieja.ref, {
+            saldoARS: increment(deltaARS),
+            saldoUSD: increment(deltaUSD),
+            ultimaActualizacion: serverTimestamp(),
+          });
+        }
+      } else {
+        if (fichaVieja && (viejo.ars !== 0 || viejo.usd !== 0)) {
+          tx.update(fichaVieja.ref, {
+            saldoARS: increment(-viejo.ars),
+            saldoUSD: increment(-viejo.usd),
+            ultimaActualizacion: serverTimestamp(),
+          });
+        }
+        if (fichaNueva && (nuevo.ars !== 0 || nuevo.usd !== 0)) {
+          tx.update(fichaNueva.ref, {
+            saldoARS: increment(nuevo.ars),
+            saldoUSD: increment(nuevo.usd),
+            ultimaActualizacion: serverTimestamp(),
+          });
+        }
+      }
+
+      if (borrar) tx.delete(trabajoRef);
+      else tx.update(trabajoRef, cambios);
+    });
+
+    return { ok: true };
+  } catch (error) {
+    const detalle = error instanceof Error ? error.message : String(error);
+    console.error(`Error guardando orden ${trabajoId} con saldo:`, error);
+    if (detalle === "Cliente no encontrado") {
+      return {
+        ok: false,
+        motivo: "no_encontrado",
+        detalle: nombreAviso,
+      };
+    }
+    return { ok: false, motivo: "error", detalle };
+  }
+}
